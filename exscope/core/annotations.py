@@ -138,7 +138,8 @@ class AnnotationProcessor:
     def extract_features(self, feature_type: Union[GenomicFeature, str], 
                         output: Path,
                         upstream: int = 0,
-                        downstream: int = 0) -> Path:
+                        downstream: int = 0,
+                        genome: Optional[Union[str, Path]] = None) -> Path:
         """Extract specific features and optionally include flanking regions.
         
         Args:
@@ -146,6 +147,7 @@ class AnnotationProcessor:
             output: Output file path
             upstream: Bases to include upstream
             downstream: Bases to include downstream
+            genome: Path to genome file (chrom sizes) required for flanking
         """
         if isinstance(feature_type, GenomicFeature):
             feature_type = feature_type.value
@@ -183,18 +185,29 @@ class AnnotationProcessor:
             filtered = pybedtools.BedTool(filtered_tmp.name)
             
             if upstream > 0 or downstream > 0:
+                if not genome:
+                    # Try to use pybedtools.slop which might use its own genome registry
+                    # but it's safer to require it here for bedtools command line
+                    raise ValueError("Genome file (-g) is required for upstream/downstream flanking")
+                    
                 # Add slop using bedtools command
-                with tempfile.NamedTemporaryFile(suffix='.bed') as slop_tmp:
-                    with open(slop_tmp.name, 'w') as outfile:
-                        result = subprocess.run(
-                            [str(p) for p in ['bedtools', 'slop', '-i', filtered.fn, 
-                             '-l', str(upstream), '-r', str(downstream)]],
-                            capture_output=True, text=True, check=True)
-                        outfile.write(result.stdout)
-                    filtered = pybedtools.BedTool(slop_tmp.name)
-                
-            # Save final result
-            filtered.saveas(str(output))
+                with tempfile.NamedTemporaryFile(suffix='.bed', delete=False) as slop_tmp:
+                    try:
+                        cmd = [str(p) for p in ['bedtools', 'slop', '-i', filtered.fn, 
+                             '-g', str(genome),
+                             '-l', str(upstream), '-r', str(downstream)]]
+                        with open(slop_tmp.name, 'w') as outfile:
+                            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+                            outfile.write(result.stdout)
+                        filtered = pybedtools.BedTool(slop_tmp.name)
+                        # Save final result while the file exists
+                        filtered.saveas(str(output))
+                    finally:
+                        if os.path.exists(slop_tmp.name):
+                            os.unlink(slop_tmp.name)
+            else:
+                # Save final result
+                filtered.saveas(str(output))
             
         return output
     
@@ -314,13 +327,103 @@ class AnnotationProcessor:
         elif format in [AnnotationFormat.GTF, AnnotationFormat.GFF, AnnotationFormat.GFF3]:
             # Implement conversion to GTF/GFF
             raise NotImplementedError(f"Conversion to {format.value} not yet implemented")
+
+    def get_gene_regions(self, gene_name: str) -> List[pybedtools.Interval]:
+        """Find all regions associated with a gene name.
+        
+        Args:
+            gene_name: Name of the gene to find
+            
+        Returns:
+            List of pybedtools.Interval objects
+        """
+        regions = []
+        
+        # Try finding in GFF database first if available
+        if self.format in [AnnotationFormat.GTF, AnnotationFormat.GFF, AnnotationFormat.GFF3]:
+            if not self.db:
+                self.create_gff_db()
+            
+            if self.db:
+                # Common attributes for gene name in GTF/GFF
+                # We search in multiple common attributes and feature types
+                search_attrs = ['gene_name', 'gene_id', 'Name', 'ID', 'gene']
+                feature_types = ['exon', 'CDS', 'gene', 'transcript']
+                
+                for ftype in feature_types:
+                    for attr in search_attrs:
+                        try:
+                            # Use gffutils to filter features
+                            for feature in self.db.features_of_type(ftype):
+                                if attr in feature.attributes:
+                                    vals = feature.attributes[attr]
+                                    if isinstance(vals, str):
+                                        vals = [vals]
+                                    if gene_name in vals:
+                                        regions.append(self._gtf_to_bed_converter(feature))
+                        except Exception:
+                            continue
+                    if regions:
+                        break # Found something, stop searching other feature types
+        
+        # BED: stream the file with a cheap substring test before parsing a line.
+        # (Iterating a 280k-line exome BED through pybedtools took ~7 s per gene.)
+        if not regions and self.format == AnnotationFormat.BED:
+            regions = self._scan_bed_for_genes([gene_name]).get(gene_name, [])
+            return regions
+
+        # Fallback to bedtool iteration if no regions found yet
+        if not regions and self.bedtool:
+            for entry in self.bedtool:
+                # Handle semicolon/comma/pipe separated names
+                # Some BED files use these as delimiters for multiple annotations
+                raw_name = entry.name
+                if not raw_name or raw_name == '.':
+                    continue
+                    
+                # Split by common delimiters
+                names = raw_name.replace(',', ';').replace('|', ';').split(';')
+                
+                # Check for exact match or startswith with underscore (e.g. BRCA1_1)
+                if gene_name in names or any(n == gene_name or n.startswith(f"{gene_name}_") for n in names):
+                    regions.append(entry)
+                    
+        return regions
     
+    def get_regions_for_genes(self, gene_names: List[str]) -> Dict[str, List[pybedtools.Interval]]:
+        """Regions for many genes; BED files are scanned once for all of them."""
+        if self.format == AnnotationFormat.BED:
+            return self._scan_bed_for_genes(gene_names)
+        return {g: self.get_gene_regions(g) for g in gene_names}
+
+    def _scan_bed_for_genes(self, gene_names: List[str]) -> Dict[str, List[pybedtools.Interval]]:
+        """One streaming pass over a (optionally gzipped) BED for several genes."""
+        import gzip
+        wanted = list(dict.fromkeys(gene_names))
+        found: Dict[str, List[pybedtools.Interval]] = {g: [] for g in wanted}
+        opener = gzip.open if str(self.annotation_path).endswith('.gz') else open
+        with opener(self.annotation_path, 'rt') as fh:
+            for line in fh:
+                if line.startswith(('#', 'track', 'browser')):
+                    continue
+                hits = [g for g in wanted if g in line]
+                if not hits:
+                    continue
+                fields = line.rstrip('\n').split('\t')
+                if len(fields) < 4 or not fields[3] or fields[3] == '.':
+                    continue
+                names = [n.strip() for n in fields[3].replace(',', ';').replace('|', ';').split(';')]
+                for g in hits:
+                    if any(n == g or n.startswith(f"{g}_") for n in names):
+                        found[g].append(pybedtools.create_interval_from_list(fields))
+        return found
+
     @staticmethod
     def _gtf_to_bed_converter(feature):
-        """Convert GTF/GFF feature to BED format."""
+        """Convert GTF/GFF feature (1-based, closed) to BED (0-based, half-open)."""
         return pybedtools.create_interval_from_list([
             feature.chrom,
-            str(feature.start),
+            str(feature.start - 1),
             str(feature.end),
             feature.name if feature.name != '.' else feature.fields[2],
             str(feature.score if feature.score != '.' else 0),

@@ -1142,6 +1142,151 @@ class ChromosomePlotter:
         
         return fig
     
+    def plot_cnv_profile(self, log2_df: pd.DataFrame, 
+                        segments_df: Optional[pd.DataFrame] = None,
+                        output: Optional[str] = None,
+                        show_plot: bool = False) -> go.Figure:
+        """Create a whole-genome CNV profile (Manhattan-style Log2R plot).
+        
+        Args:
+            log2_df: DataFrame with log2_ratio and genomic coordinates
+            segments_df: Optional DataFrame with segmented CNV regions
+            output: Output file path
+            show_plot: Whether to display plot
+            
+        Returns:
+            Plotly Figure object
+        """
+        # Prepare genomic coordinates for concatenating chromosomes
+        # (Simplified: just index for now, better to use absolute genomic pos)
+        log2_df = log2_df.dropna(subset=['log2_ratio']).copy()
+        # Natural chromosome order (chr1, chr2, ... chr10, ... chrX, chrY)
+        def _chrom_key(c):
+            c = str(c).lower()
+            c = c[3:] if c.startswith('chr') else c
+            return (0, int(c), '') if c.isdigit() else (1, 0, c)
+        order = {c: i for i, c in enumerate(sorted(log2_df['chrom'].unique(), key=_chrom_key))}
+        log2_df['_chrom_order'] = log2_df['chrom'].map(order)
+        log2_df = log2_df.sort_values(['_chrom_order', 'start']).reset_index(drop=True)
+        log2_df['idx'] = log2_df.index
+        
+        # Color points by Log2Ratio
+        log2_df['color'] = 'gray'
+        log2_df.loc[log2_df['log2_ratio'] > 0.4, 'color'] = 'blue'
+        log2_df.loc[log2_df['log2_ratio'] < -0.4, 'color'] = 'red'
+        
+        fig = go.Figure()
+        
+        # 1. Plot individual targets (exons)
+        fig.add_trace(go.Scatter(
+            x=log2_df['idx'],
+            y=log2_df['log2_ratio'],
+            mode='markers',
+            marker=dict(
+                size=4,
+                color=log2_df['color'],
+                opacity=0.5
+            ),
+            name='Targets (Exons)',
+            hovertext=log2_df['chrom'].astype(str) + ":" + log2_df['start'].astype(str) + " (" + log2_df.get('name', pd.Series('.', index=log2_df.index)).astype(str) + ")",
+            hoverinfo='text+y'
+        ))
+        
+        # 2. Plot segments if provided
+        if segments_df is not None:
+            # Map segment coordinates back to plot indices
+            # (In a real implementation, this would use absolute genomic coordinates)
+            for _, seg in segments_df.iterrows():
+                # Find indices for this segment
+                mask = (log2_df['chrom'] == seg['chrom']) & \
+                       (log2_df['start'] >= seg['start']) & \
+                       (log2_df['end'] <= seg['end'])
+                seg_indices = log2_df[mask]['idx']
+                
+                if not seg_indices.empty:
+                    fig.add_trace(go.Scatter(
+                        x=[seg_indices.min(), seg_indices.max()],
+                        y=[seg['log2'], seg['log2']],
+                        mode='lines',
+                        line=dict(color='black', width=3),
+                        name=f"Segment {seg['chrom']}",
+                        showlegend=False
+                    ))
+        
+        # Add reference lines
+        fig.add_hline(y=0, line_dash="solid", line_color="black", line_width=1)
+        fig.add_hline(y=-1.0, line_dash="dash", line_color="red", line_width=1, annotation_text="Haploid")
+        fig.add_hline(y=0.58, line_dash="dash", line_color="blue", line_width=1, annotation_text="Triploid")
+        
+        # Chromosome boundaries (approximate)
+        chrom_midpoints = []
+        chrom_labels = []
+        for chrom in log2_df['chrom'].unique():
+            chrom_idx = log2_df[log2_df['chrom'] == chrom]['idx']
+            chrom_midpoints.append(chrom_idx.mean())
+            chrom_labels.append(chrom)
+            fig.add_vline(x=chrom_idx.max(), line_width=1, line_dash="dot", line_color="lightgray")
+
+        fig.update_layout(
+            title="Whole Genome CNV Profile (Log2 Ratio vs Pool of Normals)",
+            xaxis=dict(
+                title="Genomic Position",
+                tickmode='array',
+                tickvals=chrom_midpoints,
+                ticktext=chrom_labels,
+                tickangle=-45
+            ),
+            yaxis=dict(title="Log2 Ratio", range=[-4, 2]),
+            template="plotly_white",
+            width=self.width,
+            height=self.height
+        )
+        
+        if output:
+            self._save_figure(fig, output)
+        if show_plot:
+            fig.show()
+            
+        return fig
+
+    def plot_locus_profile(self, locus_df: pd.DataFrame, 
+                          title: str = "Regional CNV Profile",
+                          output: Optional[str] = None) -> go.Figure:
+        """Plot Log2 Ratios for a specific locus/gene."""
+        fig = go.Figure()
+        
+        # Scatter points
+        fig.add_trace(go.Scatter(
+            x=locus_df['start'],
+            y=locus_df['log2_ratio'],
+            mode='markers+lines',
+            marker=dict(size=8, color='blue'),
+            name='Exons'
+        ))
+        
+        # Segmented mean overlay
+        seg_mean = locus_df['log2_ratio'].mean()
+        fig.add_trace(go.Scatter(
+            x=[locus_df['start'].min(), locus_df['end'].max()],
+            y=[seg_mean, seg_mean],
+            mode='lines',
+            line=dict(color='red', width=4, dash='dash'),
+            name='Segment Mean'
+        ))
+        
+        fig.update_layout(
+            title=f"{title} (Mean Log2R: {seg_mean:.2f})",
+            xaxis_title="Genomic Position",
+            yaxis_title="Log2 Ratio",
+            yaxis=dict(range=[-4, 2]),
+            template="plotly_white"
+        )
+        
+        if output:
+            self._save_figure(fig, output)
+            
+        return fig
+
     def _save_figure(self, fig: go.Figure, output: str):
         """Save figure to file.
         
@@ -1152,7 +1297,7 @@ class ChromosomePlotter:
         output_path = Path(output)
         
         if output_path.suffix.lower() == '.html':
-            fig.write_html(str(output_path))
+            fig.write_html(str(output_path), include_plotlyjs='directory')
         elif output_path.suffix.lower() in ['.png', '.jpg', '.jpeg', '.svg', '.pdf']:
             # Requires kaleido package
             try:
@@ -1160,13 +1305,13 @@ class ChromosomePlotter:
             except Exception as e:
                 # Fallback to HTML if image export fails
                 html_path = output_path.with_suffix('.html')
-                fig.write_html(str(html_path))
+                fig.write_html(str(html_path), include_plotlyjs='directory')
                 print(f"Warning: Could not save as {output_path.suffix}. "
                       f"Saved as HTML instead: {html_path}")
                 print(f"Install kaleido for image export: pip install kaleido")
         else:
             # Default to HTML
-            fig.write_html(str(output_path))
+            fig.write_html(str(output_path), include_plotlyjs='directory')
     
     @staticmethod
     def generate_ascii_bar(value: float, max_value: float, width: int = 40) -> str:

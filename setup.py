@@ -1,8 +1,14 @@
+import re
+from pathlib import Path
+
 from setuptools import setup, find_packages
+
+VERSION = re.search(r'__version__ = "([^"]+)"',
+                    (Path(__file__).parent / "exscope" / "__init__.py").read_text()).group(1)
 
 setup(
     name="exscope",
-    version="1.3.0",
+    version=VERSION,
     description="A genomics visualization and analysis tool integrating established bioinformatics tools.",
     author="Taimoor Khan",
     author_email="taimoorkhan@scichores.com",
@@ -18,11 +24,14 @@ setup(
         
         # Visualization dependencies
         "plotly>=5.14.0",
-        "kaleido>=0.2.0",
         "pygenometracks>=3.7",
         "pybedtools>=0.9.0"
     ],
     extras_require={
+        # PNG/PDF export of the chromosome-level Plotly figures
+        'export': ['kaleido>=0.2.0'],
+        # More accurate free-memory detection for the 'auto' depth engine
+        'lowmem': ['psutil>=5.9'],
         'dev': [
             'pytest>=7.0.0',
             'pytest-cov>=4.0.0',

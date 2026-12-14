@@ -38,22 +38,20 @@ def test_bam_processor_cram_validation(tmp_path):
     processor = BamProcessor(cram_path, reference=ref_path)
     assert processor.reference == ref_path
 
-def test_bam_processor_samtools_check(mocker):
-    """Test samtools availability check."""
-    # Mock successful samtools check
-    mocker.patch('subprocess.run', return_value=mocker.Mock(
-        stdout="samtools 1.18\\n",
-        stderr="",
-        returncode=0
-    ))
-    
-    # Should initialize successfully
-    bam_path = Path("dummy.bam")
-    processor = BamProcessor(bam_path)
-    
-    # Mock failed samtools check
-    mocker.patch('subprocess.run', side_effect=subprocess.CalledProcessError(1, 'cmd'))
-    
-    # Should raise error
+def test_bam_processor_samtools_check(tmp_path, monkeypatch):
+    """samtools availability check."""
+    from exscope.core import bam_processor as bp_mod
+    bam_path = tmp_path / "dummy.bam"
+    bam_path.touch()
+
+    # samtools present
+    monkeypatch.setattr(bp_mod.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, stdout="samtools 1.18\n", stderr=""))
+    BamProcessor(bam_path)
+
+    # samtools fails
+    def fail(*a, **k):
+        raise subprocess.CalledProcessError(1, 'cmd')
+    monkeypatch.setattr(bp_mod.subprocess, 'run', fail)
     with pytest.raises(RuntimeError, match="samtools not found"):
         BamProcessor(bam_path)

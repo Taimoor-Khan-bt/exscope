@@ -4,6 +4,8 @@ This module provides a wrapper around mosdepth for efficient coverage calculatio
 with support for different NGS data types (WGS, WES, targeted panels) and output formats.
 """
 
+import gzip
+import shutil
 import subprocess
 from pathlib import Path
 import logging
@@ -18,13 +20,101 @@ class SequencingType(Enum):
     WES = "whole_exome"
     PANEL = "targeted_panel"
 
+DEPTH_ENGINES = ('auto', 'mosdepth', 'bedcov')
+# mosdepth holds a per-base array for the longest contig (~1-2 GB for human);
+# below this much free RAM, `auto` switches to the streaming samtools bedcov.
+LOW_MEMORY_THRESHOLD_GB = 4.0
+
+
+def available_memory_gb() -> Optional[float]:
+    """Best-effort estimate of currently available RAM in GB (None if unknown)."""
+    try:
+        import psutil  # optional
+        return psutil.virtual_memory().available / 1e9
+    except Exception:
+        pass
+    try:
+        with open('/proc/meminfo') as fh:
+            for line in fh:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) * 1024 / 1e9
+    except OSError:
+        pass
+    try:
+        import os
+        return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_AVPHYS_PAGES') / 1e9
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def choose_depth_engine(requested: str = 'auto') -> str:
+    """Resolve 'auto' to a concrete engine based on free memory and installed tools."""
+    if requested not in DEPTH_ENGINES:
+        raise ValueError(f"Unknown depth engine '{requested}'. Choose from {DEPTH_ENGINES}")
+    if requested != 'auto':
+        return requested
+    have_mosdepth = shutil.which('mosdepth') is not None
+    have_samtools = shutil.which('samtools') is not None
+    if not have_mosdepth and have_samtools:
+        return 'bedcov'
+    if have_mosdepth and not have_samtools:
+        return 'mosdepth'
+    mem = available_memory_gb()
+    if mem is not None and mem < LOW_MEMORY_THRESHOLD_GB:
+        logging.info(f"{mem:.1f} GB RAM available: using low-memory depth engine (samtools bedcov)")
+        return 'bedcov'
+    return 'mosdepth'
+
+
+def _name_matches_gene(name, gene_name: str) -> bool:
+    """True if a region name (possibly 'A;B|C,D' style) refers to gene_name."""
+    if pd.isna(name):
+        return False
+    name_str = str(name).strip()
+    if not name_str or name_str == '.':
+        return False
+    names = [n.strip() for n in name_str.replace(',', ';').replace('|', ';').split(';')]
+    # Exact match, or numbered targets such as BRCA1_1
+    return any(n == gene_name or n.startswith(f"{gene_name}_") for n in names)
+
+
+def select_gene_rows(df: pd.DataFrame, gene_name: str) -> pd.DataFrame:
+    """Rows of a coverage table whose name column refers to gene_name."""
+    if 'name' not in df.columns:
+        return df.iloc[0:0].copy()
+    # Cheap substring pre-filter before the exact token match
+    candidates = df[df['name'].astype(str).str.contains(gene_name, regex=False)]
+    mask = candidates['name'].apply(_name_matches_gene, gene_name=gene_name)
+    return candidates[mask].copy()
+
+
+# chr1 length identifies the common human assemblies
+CHR1_LENGTH_TO_BUILD = {
+    248956422: 'GRCh38/hg38',
+    249250621: 'GRCh37/hg19',
+    248387328: 'T2T-CHM13',
+}
+# Below this fraction of aligned bases on targets, the BED probably does not
+# match the BAM (wrong genome build or wrong target file).
+MIN_ON_TARGET_FRACTION = 0.10
+
+
+def detect_build(contig_lengths: Dict[str, int]) -> Optional[str]:
+    """Guess the reference build from contig lengths (None if unrecognised)."""
+    for name in ('chr1', '1'):
+        if name in contig_lengths:
+            return CHR1_LENGTH_TO_BUILD.get(contig_lengths[name])
+    return None
+
+
 class CoverageCalculator:
     """Wrapper for mosdepth coverage calculation with NGS-specific optimizations."""
     
     def __init__(self, bam_path: Union[str, Path], seq_type: SequencingType,
                  target_regions: Optional[Union[str, Path]] = None,
                  reference: Optional[Union[str, Path]] = None,
-                 threads: int = 4):
+                 threads: int = 4,
+                 depth_engine: str = 'auto'):
         """Initialize CoverageCalculator.
         
         Args:
@@ -33,9 +123,17 @@ class CoverageCalculator:
             target_regions: BED file with target regions (required for WES/panel)
             reference: Optional path to reference genome (required for CRAM)
             threads: Number of threads to use
+            depth_engine: 'mosdepth' (fast, ~1-2 GB RAM), 'bedcov' (streaming,
+                a few MB RAM; targets only) or 'auto' (pick by free memory)
         """
         self.bam_path = Path(bam_path)
         self.seq_type = seq_type
+        self.depth_engine = choose_depth_engine(depth_engine)
+        if self.depth_engine == 'bedcov' and seq_type == SequencingType.WGS:
+            if depth_engine == 'bedcov':
+                raise ValueError("The bedcov engine needs target regions; use mosdepth for WGS")
+            self.depth_engine = 'mosdepth'
+
         self.target_regions = Path(target_regions) if target_regions else None
         self.reference = Path(reference) if reference else None
         self.threads = threads
@@ -58,6 +156,52 @@ class CoverageCalculator:
                 raise ValueError(f"Target regions BED file required for {self.seq_type.value}")
             if not self.target_regions.exists():
                 raise FileNotFoundError(f"Target regions file not found: {self.target_regions}")
+            
+            # Check for chromosome naming mismatch (e.g., 'chr1' vs '1')
+            self._check_chromosome_naming()
+    
+    def _check_chromosome_naming(self):
+        """Check for potential chromosome naming mismatch between BAM and BED."""
+        try:
+            # Get chromosomes from BAM header
+            bam_header = subprocess.run(
+                ['samtools', 'view', '-H', str(self.bam_path)],
+                capture_output=True, text=True, check=True
+            )
+            bam_chroms = set()
+            for line in bam_header.stdout.splitlines():
+                if line.startswith('@SQ'):
+                    for part in line.split('\t'):
+                        if part.startswith('SN:'):
+                            bam_chroms.add(part[3:])
+            
+            if not bam_chroms:
+                return  # Header might be missing or non-standard
+                
+            # Get a sample chromosome from BED file
+            # Use awk to avoid reading the whole file if it's large
+            opener = gzip.open if str(self.target_regions).endswith('.gz') else open
+            bed_chrom = ''
+            with opener(self.target_regions, 'rt') as fh:
+                for line in fh:
+                    if line.strip() and not line.startswith(('#', 'track', 'browser')):
+                        bed_chrom = line.split('\t')[0].strip()
+                        break
+            
+            if not bed_chrom:
+                return
+                
+            # Check for common mismatches
+            if bed_chrom.startswith('chr') and not any(c.startswith('chr') for c in bam_chroms):
+                logging.warning(f"Naming Mismatch: BED uses '{bed_chrom}' but BAM header has no 'chr' prefixes (e.g., '1').")
+                logging.warning("This will cause empty results in mosdepth. Consider updating your BED file.")
+            elif not bed_chrom.startswith('chr') and any(c.startswith('chr') for c in bam_chroms):
+                logging.warning(f"Naming Mismatch: BED uses '{bed_chrom}' but BAM header uses 'chr' prefixes (e.g., 'chr1').")
+                logging.warning("This will cause empty results in mosdepth. Consider updating your BED file.")
+                
+        except Exception as e:
+            # Non-critical check, don't fail if samtools or awk is missing
+            logging.debug(f"Chromosome naming check skipped: {e}")
                 
     def calculate_coverage(self, output_prefix: str, window_size: Optional[int] = None,
                          min_coverage: int = 20) -> Dict:
@@ -71,6 +215,10 @@ class CoverageCalculator:
         Returns:
             Dictionary with coverage statistics
         """
+        if self.depth_engine == 'bedcov':
+            self._run_bedcov(output_prefix)
+            return self._analyze_coverage(output_prefix, min_coverage)
+
         cmd = ['mosdepth', '-n', '-t', str(self.threads)]
         
         # Add sequencing type specific parameters
@@ -85,10 +233,6 @@ class CoverageCalculator:
         if self.reference:
             cmd.extend(['-f', str(self.reference)])
             
-        # Set thresholds for coverage distribution
-        thresholds = "1,10,20,30,50,100"
-        cmd.extend(['-T', thresholds])
-        
         cmd.extend([output_prefix, str(self.bam_path)])
         
         try:
@@ -97,6 +241,50 @@ class CoverageCalculator:
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to calculate coverage: {e.stderr.decode()}")
             
+    def _run_bedcov(self, output_prefix: str):
+        """Per-target mean depth with `samtools bedcov`, streamed to disk.
+
+        Writes `{prefix}.regions.bed.gz` in the same layout as mosdepth
+        (chrom, start, end[, name], mean depth) so downstream code is unchanged.
+        Uses the same read filter as mosdepth's default (UNMAP, SECONDARY,
+        QCFAIL, DUP; MAPQ >= 0). Unlike mosdepth it does not correct for
+        overlapping mates, so build PoN references and test samples with the
+        same engine.
+        """
+        import pysam
+
+        cmd = ['samtools', 'bedcov']
+        if self.reference:
+            cmd.extend(['--reference', str(self.reference)])
+        cmd.extend([str(self.target_regions), str(self.bam_path)])
+
+        text_path = Path(f"{output_prefix}.regions.bed")
+        n = 0
+        with open(text_path, 'w') as out:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for line in proc.stdout:
+                f = line.rstrip('\n').split('\t')
+                if len(f) < 4:
+                    continue
+                start, end = int(f[1]), int(f[2])
+                mean = float(f[-1]) / (end - start) if end > start else 0.0
+                name = f"\t{f[3]}" if len(f) >= 5 else ''
+                out.write(f"{f[0]}\t{start}\t{end}{name}\t{mean:.2f}\n")
+                n += 1
+            stderr = proc.stderr.read()
+            if proc.wait() != 0:
+                text_path.unlink(missing_ok=True)
+                raise RuntimeError(f"samtools bedcov failed: {stderr.strip()}")
+
+        # bgzip (+ tabix index when the BED is sorted), like mosdepth's output
+        gz_path = Path(f"{text_path}.gz")
+        try:
+            pysam.tabix_index(str(text_path), preset='bed', force=True)
+        except Exception:
+            pysam.tabix_compress(str(text_path), str(gz_path), force=True)
+            text_path.unlink(missing_ok=True)
+        logging.debug(f"bedcov: wrote {n} regions to {gz_path}")
+
     def _analyze_coverage(self, output_prefix: str, min_coverage: int) -> Dict:
         """Analyze coverage results and generate statistics.
         
@@ -118,6 +306,7 @@ class CoverageCalculator:
         # Add sequencing type specific metrics
         if self.seq_type != SequencingType.WGS:
             stats.update(self._calculate_target_metrics(coverage_data))
+            self._check_on_target(coverage_data)
             
         return stats
         
@@ -128,6 +317,54 @@ class CoverageCalculator:
         upper = mean_cov * 1.2
         return ((coverage >= lower) & (coverage <= upper)).mean() * 100
         
+    def _check_on_target(self, coverage_data: pd.DataFrame):
+        """Warn when almost no reads fall on the targets.
+
+        A BAM and BED from different genome builds (e.g. hg19 BAM, hg38 BED)
+        share contig names, so the naming check passes, but every target
+        then reads ~0x. Compare the depth found on targets with the total
+        aligned bases in the BAM.
+        """
+        try:
+            import pysam
+            with pysam.AlignmentFile(str(self.bam_path),
+                                     reference_filename=str(self.reference) if self.reference else None) as bam:
+                lengths = dict(zip(bam.references, bam.lengths))
+                build = detect_build(lengths)
+                if build:
+                    logging.info(f"BAM reference build: {build}")
+                mapped = sum(s.mapped for s in bam.get_index_statistics())
+                if mapped == 0:
+                    return
+                # Mean aligned span from a small sample of reads
+                spans = []
+                for read in bam.fetch(until_eof=True):
+                    if not read.is_unmapped and read.reference_end:
+                        spans.append(read.reference_end - read.reference_start)
+                        if len(spans) >= 2000:
+                            break
+            if not spans:
+                return
+            total_aligned = mapped * float(np.mean(spans))
+            lengths_t = (coverage_data['end'] - coverage_data['start']).to_numpy()
+            on_target = float((coverage_data['coverage'].to_numpy() * lengths_t).sum())
+            frac = on_target / total_aligned if total_aligned > 0 else 0.0
+
+            # Targets running off the end of a BAM contig are a sure sign
+            over = coverage_data.groupby('chrom', observed=True)['end'].max()
+            beyond = [c for c, e in over.items() if c in lengths and e > lengths[c]]
+
+            if beyond:
+                logging.warning(f"Targets extend past the end of BAM contigs {beyond[:5]}: "
+                                "the BED and BAM are from different genome builds.")
+            if frac < MIN_ON_TARGET_FRACTION:
+                logging.warning(
+                    f"Only {frac:.1%} of aligned bases fall on the targets "
+                    f"(BAM build: {build or 'unknown'}). The BED is probably from a different "
+                    "genome build or a different capture/panel design; results will be ~0x.")
+        except Exception as e:
+            logging.debug(f"On-target check skipped: {e}")
+
     def _calculate_target_metrics(self, coverage_data: pd.DataFrame) -> Dict:
         """Calculate target-specific metrics for WES/Panel data."""
         total_bases = (coverage_data['end'] - coverage_data['start']).sum()
@@ -153,15 +390,55 @@ class CoverageCalculator:
         if not coverage_file.exists():
             raise FileNotFoundError(f"Coverage file not found: {coverage_file}")
             
-        # Read mosdepth output format: chrom start end name coverage
-        df = pd.read_csv(
-            coverage_file,
-            sep='\t',
-            names=['chrom', 'start', 'end', 'name', 'coverage'],
-            compression='gzip',
-            comment='#'  # Skip comment/header lines
-        )
+        # First read the file without names to check column count
+        try:
+            # Use pandas but catch the specific EmptyDataError
+            df = pd.read_csv(
+                coverage_file,
+                sep='\t',
+                compression='gzip',
+                comment='#',
+                header=None
+            )
+        except pd.errors.EmptyDataError:
+            logging.error(f"Coverage file {coverage_file} is empty.")
+            logging.error("This often happens if there is no overlap between your BAM and BED regions.")
+            logging.error("Check if your BAM and BED use the same chromosome naming convention (e.g., 'chr1' vs '1').")
+            raise RuntimeError(f"Coverage file is empty. Please check for chromosome naming mismatches between your BAM and BED file.")
+        except Exception as e:
+            raise RuntimeError(f"Failed to read coverage file {coverage_file}: {e}")
+            
+        if df.empty:
+            raise ValueError(f"Coverage file is empty: {coverage_file}")
+            
+        # Assign names based on column count
+        # For -b option with names: chrom, start, end, name, coverage (5 cols)
+        # For -b option without names: chrom, start, end, coverage (4 cols)
+        # For window-based coverage: chrom, start, end, coverage (4 cols)
         
+        if len(df.columns) == 5:
+            df.columns = ['chrom', 'start', 'end', 'name', 'coverage']
+        elif len(df.columns) == 4:
+            df.columns = ['chrom', 'start', 'end', 'coverage']
+            # Add an empty name column to maintain compatibility
+            df['name'] = '.'
+        else:
+            # Fallback for unexpected column counts
+            logging.warning(f"Unexpected column count ({len(df.columns)}) in {coverage_file}")
+            # Assume last column is coverage, first 3 are coords
+            new_cols = ['chrom', 'start', 'end']
+            for i in range(3, len(df.columns) - 1):
+                new_cols.append(f'col_{i}')
+            new_cols.append('coverage')
+            df.columns = new_cols
+            # Map 'col_3' to 'name' if it exists
+            if 'col_3' in df.columns:
+                df = df.rename(columns={'col_3': 'name'})
+            else:
+                df['name'] = '.'
+        
+        df.attrs['depth_engine'] = self.depth_engine
+
         # Ensure proper data types
         df['start'] = df['start'].astype(int)
         df['end'] = df['end'].astype(int)
@@ -171,20 +448,21 @@ class CoverageCalculator:
     
     def get_gene_coverage(self, output_prefix: str, gene_name: str) -> pd.DataFrame:
         """Get coverage data for a specific gene.
-        
+
         Args:
             output_prefix: Prefix used for mosdepth output files
             gene_name: Name of the gene to extract coverage for
-            
+
         Returns:
             DataFrame with coverage data for the specified gene
         """
         df = self.load_coverage(output_prefix)
-        
-        # Filter for the gene (handles both exact matches and partial matches like BRCA1_1)
-        gene_df = df[df['name'].str.contains(gene_name, regex=False)].copy()
-        
+        gene_df = select_gene_rows(df, gene_name)
+
         if gene_df.empty:
+            # Diagnostic logging: show a few unique names from the file to help debug
+            unique_names = df['name'].dropna().unique()[:10]
+            logging.error(f"Gene '{gene_name}' not found. Available names (first 10): {list(unique_names)}")
             raise ValueError(f"No coverage data found for gene: {gene_name}")
-            
+
         return gene_df

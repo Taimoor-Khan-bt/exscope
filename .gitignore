@@ -232,3 +232,13 @@ test_batch_output/
 test_output*/
 final_test*.png
 README.md.backup
+# Stray outputs from manual test runs
+test_*.html
+test_*.tsv
+test_*.cnn
+plotly.min.js
+tests/test_batch_output/
+
+# Local data and private notes (not part of the package)
+bed-file/
+STRATEGY_REFAC.md

@@ -43,7 +43,7 @@ class BamProcessor:
             result = subprocess.run(['samtools', '--version'], 
                                  capture_output=True, text=True, check=True)
             logging.info(f"Using samtools: {result.stdout.split(chr(10))[0]}")
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, FileNotFoundError):
             raise RuntimeError("samtools not found. Please ensure it's installed and in PATH")
     
     def _run_samtools(self, cmd: List[str], capture_output: bool = True) -> subprocess.CompletedProcess:
@@ -133,9 +133,9 @@ class BamProcessor:
             
         # Parse relevant statistics
         stats = {}
-        for line in result.stdout.split('\\n'):
+        for line in result.stdout.splitlines():
             if line.startswith('SN'):
-                fields = line.strip().split('\\t')
+                fields = line.rstrip('\n').split('\t')
                 if len(fields) >= 3:
                     key = fields[1].strip(':')
                     value = fields[2]

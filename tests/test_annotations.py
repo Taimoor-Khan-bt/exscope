@@ -50,10 +50,14 @@ def test_gff_database_creation(sample_gtf):
     assert exons[0].start == 100
     assert exons[0].end == 200
 
-def test_feature_extraction(sample_gtf):
+def test_feature_extraction(sample_gtf, tmp_path):
     """Test feature extraction with flanking regions."""
     proc = AnnotationProcessor(sample_gtf)
     output = Path("test_output.bed")
+    
+    # Create a dummy genome file
+    genome_file = tmp_path / "genome.txt"
+    genome_file.write_text("chr1\t1000\n")
     
     try:
         # Extract exons with 50bp flanking
@@ -61,7 +65,8 @@ def test_feature_extraction(sample_gtf):
             feature_type=GenomicFeature.EXON,
             output=output,
             upstream=50,
-            downstream=50
+            downstream=50,
+            genome=genome_file
         )
         
         # Verify output

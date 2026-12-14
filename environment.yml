@@ -15,10 +15,10 @@ dependencies:
   - matplotlib=3.5.1
   - numpy=1.24.3
   - pandas=1.5.3
+  - plotly>=5.14
   - pytest=7.4.3
   - black=23.12.1
   - mypy=1.7.1
   - pip=23.3.1
   - pip:
     - igv-reports
-prefix: /home/taimoor/miniconda3/envs/exscope

@@ -50,6 +50,11 @@ class TrackConfig:
             'file_types': ['.gtf', '.gff', '.gff3'],
             'default_height': 3,
             'preferred_name': 'gene_name'
+        },
+        'bam': {
+            'file_types': ['.bam', '.cram'],
+            'default_height': 5,
+            'default_color': '#A6CEE3'
         }
     }
     
@@ -115,6 +120,13 @@ class TrackConfig:
                 'file_type': 'gtf',
                 'preferred_name': self.TRACK_TYPES['gtf']['preferred_name'],
                 'display': 'stacked'
+            })
+        elif self.track_type == 'bam':
+            config.update({
+                'file_type': 'bam',
+                'display': 'stacked',
+                'color': self.color,
+                'max_value': 50
             })
             
         # Add any additional parameters
@@ -185,6 +197,25 @@ class GenomeVisualizer:
             file_path=file_path,
             track_type='gtf',
             height=height
+        )
+        self.add_track(track)
+        
+    def add_alignment_track(self, file_path: Union[str, Path], title: str = "Alignments",
+                          color: str = "#A6CEE3", height: float = 5):
+        """Add alignment track from BAM/CRAM file.
+        
+        Args:
+            file_path: Path to BAM/CRAM file
+            title: Track title
+            color: Track color
+            height: Track height
+        """
+        track = TrackConfig(
+            title=title,
+            file_path=file_path,
+            track_type='bam',
+            height=height,
+            color=color
         )
         self.add_track(track)
         

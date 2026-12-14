@@ -186,10 +186,13 @@ class ChromosomeCoverageAnalyzer:
             
             for chrom in chromosomes:
                 try:
-                    # Get all mapped reads for this chromosome
-                    reads = [r for r in bam.fetch(chrom) if not r.is_unmapped]
-                    
-                    if len(reads) == 0:
+                    # Single streaming pass over the reads: O(1) memory per read.
+                    # (Previously every read was held in a list and every covered
+                    # position in a Python set - several GB for an exome.)
+                    num_covered_bases, aligned_bases, regions = self._stream_covered_regions(
+                        bam, chrom, max_gap=1000)
+
+                    if num_covered_bases == 0:
                         # No coverage - chromosome not sequenced
                         expected_length = expected_lengths.get(chrom, 0)
                         summary_data.append({
@@ -204,26 +207,11 @@ class ChromosomeCoverageAnalyzer:
                         })
                         covered_regions[chrom] = []
                         continue
-                    
-                    # Calculate actual covered bases using pileup
-                    # More accurate but slower - counts bases with >0 coverage
-                    covered_bases = set()
-                    total_depth = 0
-                    
-                    for pileupcolumn in bam.pileup(chrom, truncate=True):
-                        covered_bases.add(pileupcolumn.pos)
-                        total_depth += pileupcolumn.n
-                    
-                    num_covered_bases = len(covered_bases)
-                    expected_length = expected_lengths.get(chrom, max(covered_bases) if covered_bases else 0)
-                    
-                    # Calculate coverage percentage
+
+                    expected_length = expected_lengths.get(chrom, regions[-1][1])
                     percent_covered = (num_covered_bases / expected_length * 100) if expected_length > 0 else 0
-                    mean_coverage = (total_depth / num_covered_bases) if num_covered_bases > 0 else 0
-                    
-                    # Get covered regions for visualization (merge nearby positions)
-                    regions = self._merge_positions_to_regions(covered_bases, max_gap=1000)
-                    
+                    mean_coverage = aligned_bases / num_covered_bases
+
                     summary_data.append({
                         'chrom': chrom,
                         'length': expected_length,
@@ -426,6 +414,67 @@ class ChromosomeCoverageAnalyzer:
             warnings=warnings
         )
     
+    # Same reads pysam.pileup() skips by default
+    _SKIP_FLAGS = 0x4 | 0x100 | 0x200 | 0x400  # UNMAP, SECONDARY, QCFAIL, DUP
+
+    @classmethod
+    def _stream_covered_regions(cls, bam, chrom: str,
+                                max_gap: int = 1000) -> Tuple[int, int, List[Tuple[int, int]]]:
+        """Covered bases, aligned bases and merged regions for one contig.
+
+        Reads are streamed in coordinate order and their reference spans are
+        merged on the fly, so memory is proportional to the number of output
+        regions rather than to reads or covered positions.
+
+        Returns:
+            (covered_bases, aligned_bases, regions) where covered_bases is the
+            size of the union of read spans, aligned_bases the summed span
+            lengths (so aligned/covered = mean depth over covered bases), and
+            regions the spans merged across gaps <= max_gap (for plotting).
+        """
+        covered = 0
+        aligned = 0
+        regions: List[Tuple[int, int]] = []
+        cur_s = cur_e = None      # exact union interval being extended
+        reg_s = reg_e = None      # display region (gaps <= max_gap merged)
+
+        for read in bam.fetch(chrom):
+            if read.flag & cls._SKIP_FLAGS:
+                continue
+            rs, re_ = read.reference_start, read.reference_end
+            if re_ is None or re_ <= rs:
+                continue
+            aligned += re_ - rs
+            if cur_e is None:
+                cur_s, cur_e = rs, re_
+            elif rs <= cur_e:
+                if re_ > cur_e:
+                    cur_e = re_
+                continue
+            else:
+                covered += cur_e - cur_s
+                if reg_e is None:
+                    reg_s, reg_e = cur_s, cur_e
+                elif cur_s - reg_e <= max_gap:
+                    reg_e = cur_e
+                else:
+                    regions.append((reg_s, reg_e))
+                    reg_s, reg_e = cur_s, cur_e
+                cur_s, cur_e = rs, re_
+
+        if cur_e is not None:
+            covered += cur_e - cur_s
+            if reg_e is None:
+                reg_s, reg_e = cur_s, cur_e
+            elif cur_s - reg_e <= max_gap:
+                reg_e = cur_e
+            else:
+                regions.append((reg_s, reg_e))
+                reg_s, reg_e = cur_s, cur_e
+            regions.append((reg_s, reg_e))
+
+        return covered, aligned, regions
+
     def _merge_positions_to_regions(self, positions: set, max_gap: int = 1000) -> List[Tuple[int, int]]:
         """Merge covered positions into contiguous regions.
         

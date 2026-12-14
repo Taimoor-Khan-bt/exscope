@@ -5,6 +5,90 @@ All notable changes to ExScope will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-14
+
+### Highlights
+
+- **New exon view**: the default output for `single` and `batch`. Introns are collapsed, exons are numbered, and under-covered bases are flagged, with static (PNG/PDF/SVG) or interactive (HTML) output plus a per-exon coverage table.
+- **Runs on low-spec laptops**: a low-memory depth engine and a rewritten batch pipeline cut peak memory from 8.3 GB to 0.2–0.7 GB for a 4-gene batch.
+- **Experimental CNV commands**: `reference` builds a Pool of Normals, and `segment` produces log2-ratio profiles.
+- **Genome-build check**: warns when the BAM and target BED come from different builds (e.g. hg19 BAM with an hg38 BED), which used to give 0× everywhere with no warning.
+
+### Added
+
+- **Exon view** (`exscope/visualizers/exon_view.py`, `exscope/core/exon_coverage.py`)
+  - Collapsed introns, with exon widths proportional to √length; exons run 5′→3′ on either strand.
+  - Per-base depth panel with bases below `--min-depth` (default 20) in vermilion and a threshold line.
+  - Numbered exon row coloured only for problems: orange = some bases below threshold, hatched vermilion = most bases below. Colour-blind safe (Okabe–Ito palette plus hatching).
+  - Optional log2-ratio panel with `--pon-reference`: per-exon ratio, ±2×PoN-spread band, and 1/2/3-copy lines.
+  - `.png`, `.pdf`, `.svg` (matplotlib) or `.html` (Plotly, with per-exon hover: coordinates, mean/min depth, % ≥ threshold, exact low-coverage intervals).
+  - Per-exon table next to every output (`<output>.exons.tsv`); `batch` writes a combined `exon_coverage.tsv`.
+  - New options: `--view {exon,tracks}`, `--min-depth`, `--min-exon-length`, and `--format {png,pdf,svg,html}` for `batch`.
+- **Depth engines**: `--depth-engine {auto,mosdepth,bedcov}` on `single`, `batch`, `chromosome`, `reference` and `segment`.
+  - `bedcov` streams through `samtools bedcov` in a few MB of RAM and writes the same `regions.bed.gz` layout as mosdepth.
+  - `auto` (the default) uses mosdepth unless less than 4 GB RAM is free or mosdepth is missing.
+  - Agreement with mosdepth on real panel data: r = 0.99997; 99% of targets within 2%.
+- **`batch --plot-workers N`**: caps concurrent plotting processes. By default the number is fitted to free RAM.
+- **Experimental CNV analysis** (`exscope/core/cnv.py`)
+  - `exscope reference`: Pool of Normals from known-normal BAMs. Stores each target's median normalised log2 depth, its spread, and a reliability flag (median depth ≥ 5×). Records the depth engine used.
+  - `exscope segment`: log2 ratios against the PoN, simple binary segmentation, and a genome-wide HTML profile.
+  - `single --pon-reference`: per-exon log2 ratios in the exon view.
+  - These commands have not yet been benchmarked against a truth set.
+- **Genome-build and on-target checks**
+  - The BAM's build is detected from the length of chr1 (hg38, hg19, T2T-CHM13).
+  - A warning is shown when fewer than 10% of aligned bases fall on the targets, or when targets extend past a contig's end.
+- **Python API** exported from `exscope`: `load_gene_coverage`, `GeneCoverage`, `Exon`, `CNVReferenceBuilder`, `CNVProcessor`, `CNVSegmenter`.
+- **Self-contained test data** (`tests/conftest.py`): a synthetic BAM and BED replace the external `ex-data/` files.
+
+### Changed
+
+- **`single` and `batch` default to the exon view.** Use `--view tracks` for the previous pyGenomeTracks plot.
+  - Exon-view batch files are named `<gene>_exons.<format>`; the tracks view still writes `<gene>_visualization.png`.
+- **`batch` computes depth once** for all targets (tracks view) or only for the requested genes (exon view). It used to re-run mosdepth over the whole target set once per gene, in parallel.
+- **Faster gene lookup in BED files**: a streaming scan instead of pybedtools iteration (0.2 s instead of 7 s per gene on a 284k-line exome BED). `batch` scans once for all genes.
+- **Genes missing from the annotation** are now listed as failed in `batch` results and in `batch_summary.txt` for both views.
+- **HTML outputs** (exon view, `segment`, `chromosome-coverage`) write `plotly.min.js` once per output folder instead of embedding 4.8 MB in each file. Pages still work offline; copy `plotly.min.js` along with them.
+- **mosdepth no longer computes `-T` threshold files**, which nothing used. They were a large share of its memory.
+- **Dependencies**
+  - `kaleido` is now optional (`pip install exscope[export]`); `psutil` is optional (`exscope[lowmem]`).
+  - Removed the unused `scikit-learn` and `seaborn` from `requirements.txt`; added the missing `pybedtools` and `pygenometracks`.
+- **Version is defined once**, in `exscope/__init__.py`. It was 0.3.0 there and 1.3.0 in `setup.py` and the CLI.
+
+### Fixed
+
+- **`chromosome-coverage` memory use**: it held every read of a chromosome in a list and every covered position in a Python set (several GB for an exome). It now uses one streaming pass, and its output is identical to before.
+- **CNV log2 ratios were not depth-normalised**: a sample sequenced 2× deeper than the normals read as +1 everywhere, and a real heterozygous deletion as 0.
+- **CNV sample and reference matched by row order**: they are now joined on coordinates.
+- **CNV zero-depth reference targets** produced huge spurious ratios. They are now masked.
+- **`exscope segment` always exited with an error** because `numpy` was not imported in the CLI.
+- **`segment -o` without `.html`** overwrote the plot with the segments table.
+- **Segmenter off-by-one** prevented splits near the end of a chromosome.
+- **CNV profile plot** ordered chromosomes as chr1, chr10, chr11…
+- **GTF/GFF regions were shifted by one base** (1-based starts written as 0-based BED).
+- **Plotly copy-number reference lines** were silently dropped in HTML output.
+- **`BamProcessor.get_stats()`** never parsed anything: it split on the literal two-character strings `\n` and `\t`.
+- **A missing `samtools`** raised a raw `FileNotFoundError` instead of a clear message.
+- **The chromosome-naming check** used a shell `grep` and failed on `.bed.gz` files.
+- **Integration tests** depended on files outside the repository and returned `False` instead of failing, so they could never fail.
+
+### Performance
+
+Peak memory of the whole process tree, on an Ion Torrent BRCA panel BAM with a 284k-target exome BED:
+
+| Command | 1.3.0 | 1.4.0 |
+|---|---|---|
+| `batch`, 4 genes, `--threads 4` | 8,275 MB, 46.7 s | 675 MB, 6.5 s (exon view); 2,216 MB (tracks view) |
+| `batch`, 4 genes, `--plot-workers 1` | — | 209 MB, 9.5 s |
+| `single` (gene plot) | 2,215 MB, 30 s | 187 MB, 6 s (exon view) |
+| per-target depth, whole BED | 2,099 MB (mosdepth) | 7.5 MB (`--depth-engine bedcov`) |
+
+### Known limitations
+
+- Target BEDs without a strand column are drawn in genomic order. Use a 6-column BED or a GTF for 5′→3′ order.
+- Exon numbers are the order of the merged annotation intervals, not transcript (e.g. MANE) exon numbers. A GTF with several transcripts is merged into their union.
+- PoN references and test samples should use the same `--depth-engine`. bedcov counts overlapping read mates twice; a warning is printed on mismatch.
+- `.cnn` references from pre-release development builds (no `reliable` column) are loaded with a warning; rebuild them with `exscope reference`.
+
 ## [1.3.0] - 2024-12-01
 
 ### 🔬 MAJOR: Scientifically Validated Visualizations for WES

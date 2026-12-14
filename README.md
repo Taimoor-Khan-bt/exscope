@@ -1,520 +1,279 @@
 # ExScope
 
-ExScope is a comprehensive genomic visualization tool that leverages established bioinformatics algorithms for efficient coverage analysis and publication-quality genome visualizations.
+ExScope turns exome and panel BAM/CRAM files into readable, per-exon coverage reports. It shows which exons are covered, which bases fall below your depth threshold, and, with a Pool of Normals, how each exon's depth compares with normal samples. It runs on ordinary laptops.
+
+![Exon view (simulated data)](docs/images/exon_view_example.png)
+
+*Exon view of a simulated gene. Introns are collapsed, exons are numbered 5′→3′, bases below 20× are shown in vermilion, and exons with gaps are coloured. The bottom panel shows each exon's log2 ratio against a Pool of Normals; exons 7–9 carry a simulated heterozygous deletion.*
 
 ## Features
 
-- **Established Tools Integration**: Uses mosdepth for coverage calculation, samtools for BAM/CRAM operations, and pyGenomeTracks for visualization
-- **Multi-Mode Visualization**: Single gene, batch processing, or whole chromosome visualization
-- **Multiple File Format Support**: BAM/CRAM files with BED/GTF/GFF annotations
-- **Parallel Processing**: Fast batch processing with multiprocessing support
-- **User-Friendly CLI**: Simple command-line interface with intuitive subcommands
-- **Strand-specific Coverage Visualization**: Directional coverage analysis
-- **Exon Structure Visualization**: Clear exon annotations with directional indicators
-- **Efficient GTF/GFF Parsing**: Caching system for fast annotation processing
-- **Progress Tracking**: Real-time progress for long-running operations
+- **Exon view** for one gene or many:
+  - collapsed introns, numbered exons, per-base depth, flagged low-coverage bases;
+  - static PNG/PDF/SVG or interactive HTML (hover for coordinates, depth and the exact low-coverage intervals);
+  - a per-exon coverage table for reports.
+- **Runs in a few hundred MB of RAM.** A streaming `samtools bedcov` depth engine and a batch pipeline that reads only the genes you ask for (see [Performance](#performance)).
+- **Genome-build check.** Warns when the BAM and BED come from different builds (e.g. hg19 BAM with an hg38 BED) instead of quietly reporting 0×.
+- **Chromosome-level screen.** Depth ratios against the autosomal mean, for a sex check and whole-chromosome aneuploidy.
+- **Experimental CNV tools.** A Pool of Normals reference, per-exon log2 ratios, segmentation and a genome-wide profile.
+- **Built on established tools:** mosdepth, samtools, pysam, pyGenomeTracks and bedtools.
+
+> **Scope.** ExScope is a research tool for coverage QC and visualisation. Its CNV and chromosome-level outputs have **not** been benchmarked against a clinical truth set. Do not use them on their own for diagnostic decisions; confirm findings with an orthogonal method (e.g. MLPA or qPCR).
 
 ## Installation
 
 ### Prerequisites
 
-ExScope requires the following external bioinformatics tools:
-
 | Tool | Version | Purpose |
 |------|---------|---------|
-| **mosdepth** | >= 0.3.0 | Fast BAM/CRAM depth calculation |
-| **samtools** | >= 1.15 | SAM/BAM/CRAM file manipulation |
-| **bedtools** | >= 2.30 | Genomic region operations |
+| **samtools** | ≥ 1.15 | BAM/CRAM access, low-memory depth engine (`bedcov`) |
+| **mosdepth** | ≥ 0.3.0 | Fast depth engine (default when RAM allows) |
+| **bedtools** | ≥ 2.30 | Interval operations |
 
-#### Install via Conda (Recommended)
+ExScope works if only one of samtools or mosdepth is installed; it picks whichever is available.
+
+#### Conda (recommended)
 
 ```bash
-# Create a new conda environment
-conda create -n exscope python=3.8
-
-# Activate the environment
+conda env create -f environment.yml
 conda activate exscope
-
-# Install bioinformatics tools
-conda install -c bioconda mosdepth samtools bedtools
-```
-
-#### Install via System Package Manager
-
-For Ubuntu/Debian:
-
-```bash
-sudo apt-get update
-sudo apt-get install samtools bedtools
-```
-
-For mosdepth, download from [GitHub releases](https://github.com/brentp/mosdepth/releases).
-
-### Install ExScope
-
-1. Clone the repository:
-```bash
-git clone https://github.com/Taimoor-Khan-bt/exscope.git
-cd exscope
-```
-
-2. Install ExScope and Python dependencies:
-```bash
 pip install -e .
 ```
 
-This automatically installs all required Python dependencies:
-- pysam >= 0.22.0
-- pandas >= 1.5.0
-- numpy >= 1.24.0
-- gffutils >= 0.12
-- pybedtools >= 0.9.0
-- pygenometracks >= 3.7
-- matplotlib >= 3.5.0
-- tqdm >= 4.65.0
+Or install the tools into an existing environment:
 
-3. Verify installation:
+```bash
+conda install -c bioconda -c conda-forge samtools mosdepth bedtools
+pip install -e .
+```
+
+#### Optional extras
+
+```bash
+pip install -e ".[export]"   # kaleido: PNG/PDF export of chromosome-level Plotly figures
+pip install -e ".[lowmem]"   # psutil: more accurate free-memory detection
+pip install -e ".[dev]"      # pytest and linters
+```
+
+Check the installation:
+
 ```bash
 exscope --version
 ```
 
-## Usage
-
-ExScope provides three main operational modes:
-
-### 1. Single Gene Visualization
-
-Visualize coverage and annotations for a single gene:
+## Quick start
 
 ```bash
-exscope single <BAM_FILE> <ANNOTATION_FILE> -g <GENE_NAME> -o <OUTPUT_FILE>
+# One gene, static image + per-exon table (brca1.exons.tsv)
+exscope single sample.bam targets.bed -g BRCA1 -o brca1.png
+
+# Many genes, interactive HTML, plus exon_coverage.tsv for all of them
+exscope batch sample.bam targets.bed --genes-file genes.txt -d report/ --format html
 ```
 
-**Required Arguments:**
-- `BAM_FILE`: Input BAM/CRAM file (must be indexed)
-- `ANNOTATION_FILE`: Annotation file in BED, GTF, or GFF format
-- `-g, --gene`: Gene name to visualize
-- `-o, --output`: Output file path (PNG/SVG/PDF)
+## Commands
 
-**Optional Arguments:**
-- `--reference`: Reference genome FASTA (required for CRAM files)
-- `--threads`: Number of threads (default: 4)
-- `--dpi`: Image resolution (default: 100)
+| Command | What it does |
+|---|---|
+| `single` | Exon view (default) or genomic tracks for one gene |
+| `batch` | Exon views and a combined coverage table for many genes |
+| `chromosome` | Coverage tracks along a whole chromosome |
+| `chromosome-coverage` | Chromosome-level depth ratios: sex check and aneuploidy screen |
+| `reference` | *Experimental.* Build a Pool of Normals (`.cnn`) |
+| `segment` | *Experimental.* Log2 ratios against a PoN, segmentation, genome-wide profile |
 
-**Example:**
-```bash
-exscope single sample.bam targets.bed -g BRCA1 -o brca1_coverage.png --threads 4
-```
+Global options: `--verbose`, `--version`, `--help`. Run `exscope <command> --help` for every option.
 
-### 2. Batch Processing
-
-Process multiple genes in parallel:
-
-```bash
-exscope batch <BAM_FILE> <ANNOTATION_FILE> -g <GENE_LIST> -d <OUTPUT_DIR>
-```
-
-**Required Arguments:**
-- `BAM_FILE`: Input BAM/CRAM file (must be indexed)
-- `ANNOTATION_FILE`: Annotation file in BED, GTF, or GFF format
-- `-g, --genes`: Comma-separated list of gene names
-- `-d, --output-dir`: Output directory for results
-
-**Alternative Input:**
-- `--genes-file`: Path to file containing gene names (one per line)
-
-**Optional Arguments:**
-- `--reference`: Reference genome FASTA (required for CRAM files)
-- `--threads`: Number of parallel processes (default: 4)
-- `--no-parallel`: Disable parallel processing
-- `--dpi`: Image resolution (default: 100)
-
-**Examples:**
-```bash
-# Comma-separated gene list
-exscope batch sample.bam targets.bed -g "BRCA1,BRCA2,TP53" -d results/ --threads 8
-
-# From file
-exscope batch sample.bam targets.bed --genes-file genes.txt -d results/
-```
-
-### 3. Chromosome Visualization
-
-Visualize coverage across an entire chromosome:
+### `single`: one gene
 
 ```bash
-exscope chromosome <BAM_FILE> <ANNOTATION_FILE> -c <CHROMOSOME> -o <OUTPUT_FILE>
+exscope single <BAM> <ANNOTATION> -g <GENE> -o <OUTPUT>
 ```
 
-**Required Arguments:**
-- `BAM_FILE`: Input BAM/CRAM file (must be indexed)
-- `ANNOTATION_FILE`: Annotation file in BED, GTF, or GFF format
-- `-c, --chromosome`: Chromosome name (e.g., chr17, chr1, chrX)
-- `-o, --output`: Output file path (PNG/SVG/PDF)
+- `ANNOTATION` can be a BED (capture targets) or a GTF/GFF (gene models). In BED files the gene is matched against the name column, which may hold several names separated by `;`, `,` or `|`. Numbered names such as `BRCA1_3` also match.
+- The output format follows the file extension: `.png`, `.pdf`, `.svg`, or `.html` (interactive).
 
-**Optional Arguments:**
-- `--reference`: Reference genome FASTA (required for CRAM files)
-- `--threads`: Number of threads (default: 4)
-- `--dpi`: Image resolution (default: 100)
+| Option | Default | Meaning |
+|---|---|---|
+| `--view {exon,tracks}` | `exon` | `tracks` gives the previous pyGenomeTracks plot in genomic coordinates |
+| `--min-depth N` | 20 | Bases below N× are flagged; it also sets each exon's status |
+| `--min-exon-length N` | 20 | Annotation pieces shorter than N bp after merging are dropped (e.g. 1-bp variant sites in annotated target BEDs) |
+| `--pon-reference FILE` | – | Add a per-exon log2-ratio panel (*experimental*, BED annotation only) |
+| `--depth-engine` | `auto` | Depth backend, used for `--pon-reference` and `--view tracks` (see [Low-memory use](#low-memory-use)) |
+| `--reference FASTA` | – | Required for CRAM |
+| `--dpi`, `--threads` | 100, 4 | Image resolution; threads for depth calculation |
 
-**Example:**
-```bash
-exscope chromosome sample.bam targets.bed -c chr17 -o chr17_coverage.png
-```
+**Exon status** (exon row and table): **pass** means every base is ≥ threshold. **partial** (orange) means some bases are below it. **fail** (hatched vermilion) means more than half are below it, or the exon has no reads. Exons run 5′→3′ when the strand is known (GTF/GFF or a 6-column BED); otherwise they are drawn in genomic order.
 
-### 4. Chromosome-Level Coverage Analysis for WES (Scientifically Validated!)
-
-Analyze coverage across all chromosomes to detect deletions and chromosomal abnormalities using **normalized depth ratios** - the clinical standard for CNV detection:
+### `batch`: many genes
 
 ```bash
-exscope chromosome-coverage <BAM_FILE> -d <OUTPUT_DIR>
+exscope batch <BAM> <ANNOTATION> (-g GENE1,GENE2 | --genes-file genes.txt) -d <OUTPUT_DIR>
 ```
 
-**Required Arguments:**
-- `BAM_FILE`: Input BAM/CRAM file (single sample mode)
-- `-d, --output-dir`: Output directory for results
+| Option | Default | Meaning |
+|---|---|---|
+| `--format {png,pdf,svg,html}` | `png` | Exon view format |
+| `--view {exon,tracks}` | `exon` | As in `single` |
+| `--min-depth`, `--min-exon-length` | 20, 20 | As in `single` |
+| `--threads N` | 4 | Upper limit on parallel processes |
+| `--plot-workers N` | fitted to free RAM | Fixed number of concurrent plotting processes |
+| `--no-parallel` | – | Render one gene at a time |
+| `--depth-engine` | `auto` | Used by the tracks view |
 
-**Visualization Options:**
-- `--plot-type ratio`: **Normalized depth ratio** (DEFAULT, RECOMMENDED) - Shows chromosome depth / autosomal mean
-- `--plot-type clinical`: **Two-panel clinical report** - Ratio (top) + absolute depth (bottom) for comprehensive WES analysis
-- `--plot-type qc-breadth`: **Coverage breadth QC** - Actual % covered vs expected % for WES (data quality metric only)
-- `--plot-type legacy`: DEPRECATED log-scaled visualization (not clinically validated, backward compatibility only)
-- `--all-plots`: Generate all plot types (overrides --plot-type)
+Outputs: `<gene>_exons.<format>` per gene, `exon_coverage.tsv` (one row per exon for all genes) and `batch_summary.txt`. Genes not found in the annotation are listed as failed.
 
-**Other Arguments:**
-- `--bams`: Multiple BAM files for comparison (e.g., `--bams sample1.bam sample2.bam`)
-- `--bams-file`: File containing BAM paths (one per line)
-- `--reference`: Reference genome FASTA (required for CRAM files)
-- `--threads`: Number of threads (default: 1, max: 2 to prevent system overload)
-- `--dpi`: Image resolution for plots (default: 300 for publication quality)
-- `--export-format`: Output format(s): `html`, `png`, `pdf`, `svg` (default: `html`)
-- `--width`: Plot width in pixels (default: 1400)
-- `--height`: Plot height in pixels (default: 800)
-
-**Output Files:**
-- `<sample>_normalized_ratio.html`: **Normalized depth ratio plot** (default, clinically validated)
-- `<sample>_clinical_report.html`: **Two-panel WES report** (with `--plot-type clinical`)
-- `<sample>_coverage_breadth_qc.html`: **QC metric** (with `--plot-type qc-breadth`)
-- `<sample>_chromosome_report.txt`: Human-readable text report with interpretations
-- `<sample>_chromosome_summary.tsv`: Tab-delimited coverage statistics with normalized ratios
-- `<sample>_covered_regions.tsv`: Genomic coordinates of all covered regions
-- `chromosome_comparison.html`: Multi-sample comparison (when multiple BAMs provided)
-- `chromosome_heatmap.html`: Coverage heatmap across samples
-
-**Quick Start (Recommended Default):**
-```bash
-# Generates scientifically validated normalized depth ratio plot
-exscope chromosome-coverage wes_sample.bam -d chr_analysis/
-# Output: 1 HTML file showing chromosome/autosomal mean ratios
-```
-
-**Comprehensive Clinical Report:**
-```bash
-# Two-panel visualization: ratio (clinical) + depth (QC)
-exscope chromosome-coverage wes_sample.bam -d analysis/ --plot-type clinical
-# Perfect for clinical CNV detection in WES data
-```
-
-**All Visualizations:**
-```bash
-# Generate all plot types for thorough analysis
-exscope chromosome-coverage wes_sample.bam -d analysis/ --all-plots
-# Output: 4 HTML files (ratio + clinical + bar chart + QC breadth)
-```
-
-**Publication-Ready Figures (High-Resolution PDF/PNG):**
-```bash
-# Generate clinical report in multiple formats at 300 DPI
-exscope chromosome-coverage wes_sample.bam -d figures/ \
-  --plot-type clinical \
-  --export-format html png pdf \
-  --dpi 300 \
-  --width 1600 \
-  --height 1200
-# Output: Interactive HTML + publication-ready PNG + PDF
-```
-
-**Multi-Sample Comparison:**
-```bash
-exscope chromosome-coverage --bams normal.bam patient.bam -d comparison/
-```
-
-**Use Case: Aneuploidy and CNV Detection in WES**
-
-ExScope uses normalized depth ratios to detect chromosomal abnormalities in WES data:
+### `chromosome`: whole chromosome
 
 ```bash
-exscope chromosome-coverage wes_sample.bam -d cnv_analysis/
+exscope chromosome <BAM> <ANNOTATION> -c chr17 -o chr17.png
 ```
 
-The tool will:
-1. Calculate mean depth for all chromosomes (chr1-22, X, Y, MT) using pileup analysis
-2. Compute autosomal mean depth (chr1-22 only, excluding X/Y/MT)
-3. Calculate normalized ratio = (chromosome depth) / (autosomal mean depth)
-4. Apply biological interpretation based on clinically validated thresholds
-5. Infer sex chromosome karyotype (XX, XY, X0, XXY, XYY, XXX)
-6. Flag potential deletions, duplications, and aneuploidies
-7. Generate interactive plots with reference lines and clinical interpretations
+### `chromosome-coverage`: sex check and aneuploidy screen
 
-**Visualization Features (Scientifically Validated!):**
-- **Normalized Depth Ratio** (NEW DEFAULT!): Clinically validated metric for CNV detection
-  - **Ratio = 1.0**: Normal diploid (2 copies) - GREEN
-  - **Ratio = 0.5**: Haploid (1 copy, normal for chrX/Y in males) - YELLOW/ORANGE
-  - **Ratio = 1.5**: Trisomy (3 copies) - ORANGE
-  - **Ratio < 0.3**: Complete deletion (nullisomy) - RED
-  - **Ratio > 1.6**: Tetrasomy or higher - RED
-  - **Reference lines** at 1.0 (diploid), 0.5 (haploid), 1.5 (trisomy)
-  - **Works equally for WES, WGS, targeted panels** (sequencing-agnostic metric)
-  
-- **Two-Panel Clinical Report** (Comprehensive WES analysis):
-  - **Top panel**: Normalized ratios for clinical interpretation (CNV detection)
-  - **Bottom panel**: Absolute coverage depth for data quality assessment
-  - **Clear separation** between clinical signal and QC metrics
-  - **Comprehensive title** with karyotype, autosomal mean, and flagged deletions
-  
-- **Coverage Breadth QC** (Data quality only, NOT clinical):
-  - Shows (actual % covered) / (expected % for chromosome in WES)
-  - **Green** (≥80% of expected): Good WES coverage
-  - **Orange** (50-80%): Partial WES coverage
-  - **Red** (<50%): Poor WES coverage for this chromosome
-  - **Warning**: This is a QC metric, NOT suitable for clinical CNV detection
-  
-- **Interactive HTML**: Hover tooltips showing:
-  - Chromosome name and length
-  - Actual mean depth (e.g., "152.3x")
-  - Normalized ratio (e.g., "1.02")
-  - Biological interpretation (e.g., "Normal diploid")
-  - Status and covered bases
-  - **Always shows real numbers** - no hidden transformations
-
-**Karyotype Inference:**
-ExScope automatically infers karyotype from sex chromosome normalized ratios:
-- **XX** (Normal female): chrX ratio ~1.0, chrY ratio <0.15
-- **XY** (Normal male): chrX ratio ~0.5, chrY ratio ~0.5
-- **X0** (Turner syndrome): chrX ratio ~0.5, chrY ratio <0.15
-- **XXY** (Klinefelter): chrX ratio ~1.0, chrY ratio ~0.5
-- **XYY** syndrome: chrX ratio ~0.5, chrY ratio ~1.0
-- **XXX** (Triple X): chrX ratio ~1.0, chrY ratio <0.15
-- **Unknown**: When ratios don't match expected patterns
-
-**Clinical Interpretation Guide:**
-
-**Autosomal Chromosomes (chr1-22):**
-- **Ratio 0.9-1.1** (Normal diploid): Expected for normal samples
-- **Ratio 0.4-0.6** (Hemizygous deletion): One copy lost
-- **Ratio < 0.3** (Homozygous deletion): Both copies lost (rare, lethal for most chromosomes)
-- **Ratio 1.4-1.6** (Trisomy): Three copies present (e.g., Down syndrome = chr21 ratio ~1.5)
-- **Ratio > 1.6** (Tetrasomy or higher): Four or more copies (very rare)
-
-**Sex Chromosomes (chrX, chrY):**
-- **Male (XY karyotype)**:
-  - chrX ratio ~0.5 (one copy, normal)
-  - chrY ratio ~0.5 (one copy, normal)
-  
-- **Female (XX karyotype)**:
-  - chrX ratio ~1.0 (two copies, normal)
-  - chrY ratio ~0.0 (absent, normal)
-  
-- **Turner syndrome (X0)**:
-  - chrX ratio ~0.5 (one copy instead of two)
-  - chrY ratio ~0.0 (absent)
-  
-- **Klinefelter syndrome (XXY)**:
-  - chrX ratio ~1.0 (two copies in male)
-  - chrY ratio ~0.5 (one copy)
-
-**Why Normalized Depth Ratios?**
-
-The normalized depth ratio approach is the clinical standard for CNV detection because:
-
-1. **Sequencing-agnostic**: Works equally for WES, WGS, targeted panels
-2. **Biologically meaningful**: Ratio directly reflects copy number
-3. **No arbitrary transformations**: Visual representation matches biological reality
-4. **Clinically validated**: Aligns with ACMG/CAP guidelines for CNV interpretation
-5. **Reference values have meaning**: 1.0 = diploid, 0.5 = haploid, 1.5 = trisomy
-6. **Hover tooltips show actual values**: Never hides real numbers from clinicians
-7. **WES-specific**: Designed for whole-exome sequencing where only ~2% of genome is covered
-
-**Previous Approach (DEPRECATED):**
-The legacy `plot_chromosome_tracks()` method used log transformation with an arbitrary scale factor, which:
-- Created false visual equivalences (0.15% actual coverage displayed as ~30% visual width)
-- Conflated WES target regions with biological deletions
-- Mixed QC metrics (breadth) with clinical signals (depth)
-- Not suitable for clinical CNV detection
-
-### Global Options
-
-Available for all subcommands:
-- `--verbose`: Enable detailed logging
-- `--version`: Show version information
-- `--help`: Show help message
-
-## Complete Examples
-
-### Example 1: Basic Single Gene
 ```bash
-exscope single Example_deduped.bam xgen-targets-hg38.bed \
-  -g BRCA1 \
-  -o brca1_visualization.png \
-  --threads 4 \
-  --dpi 300
+exscope chromosome-coverage <BAM> -d <OUTPUT_DIR>
+exscope chromosome-coverage --bams s1.bam s2.bam -d comparison/
 ```
 
-### Example 2: CRAM File with Reference
+This computes each chromosome's mean depth over covered bases, divided by the mean of chr1–22. A ratio of about 1.0 means two copies, about 0.5 one copy, and about 1.5 three copies. The sex-chromosome karyotype (XX, XY, X0, XXY, XYY, XXX) is inferred from the chrX and chrY ratios.
+
+- `--plot-type {ratio,clinical,qc-breadth,legacy}`, `--all-plots`: which figures to write. `clinical` adds an absolute-depth panel below the ratios; `qc-breadth` is a data-quality metric only.
+- `--export-format html png pdf svg`, `--dpi`, `--width`, `--height`: figure export (PNG/PDF need `.[export]`).
+- Outputs: `<sample>_normalized_ratio.html`, `<sample>_chromosome_report.txt`, `<sample>_chromosome_summary.tsv`, `<sample>_covered_regions.tsv`, plus `chromosome_comparison.html` and `chromosome_heatmap.html` for several samples.
+
+Whole-chromosome ratios detect large events (aneuploidy, sex-chromosome karyotype). They cannot detect exon- or gene-level deletions; use the exon view with a PoN for those.
+
+### Experimental: Pool of Normals and log2 ratios
+
 ```bash
-exscope single sample.cram targets.bed \
-  -g TP53 \
-  -o tp53_coverage.png \
-  --reference hg38.fa \
-  --threads 4
+# 1. Build a reference from known-normal samples (10+ recommended, same capture kit)
+exscope reference targets.bed --bams-file normals.txt -o pon.cnn
+
+# 2. Per-exon log2 ratios in the exon view
+exscope single sample.bam targets.bed -g BRCA1 -o brca1.png --pon-reference pon.cnn
+
+# 3. Genome-wide profile and segments (profile.html + profile_segments.tsv)
+exscope segment sample.bam targets.bed --pon-reference pon.cnn -o profile.html
 ```
 
-### Example 3: Batch Processing
+Method:
+- Each sample's per-target depth is divided by that sample's median, so sequencing depth cancels out.
+- The reference stores the median normalised log2 depth of the normals, its spread, and a reliability flag (median depth ≥ 5×).
+- Samples are matched to the reference on coordinates. Ratios are median-centred, and unreliable targets are masked.
+- Expected values: 0 for two copies, −1 for one copy, +0.58 for three copies.
+
+Build the reference and analyse samples with the same `--depth-engine`. The segmenter is a simple binary split on mean differences, not full CBS. Benchmarking against a truth set is planned for a later release.
+
+## Low-memory use
+
+mosdepth is fast, but it reserves memory for the whole longest chromosome: about 1–2 GB for a human genome, however small the data. ExScope has two depth engines:
+
+| `--depth-engine` | Peak RAM | Notes |
+|---|---|---|
+| `mosdepth` | ~1–2 GB | Fastest on large exomes with several threads |
+| `bedcov` | a few MB | Streams through `samtools bedcov`; same output format |
+| `auto` (default) | – | `mosdepth`, unless less than 4 GB RAM is free or mosdepth is missing |
+
+On real panel data the two agree at r = 0.99997, with 99% of targets within 2%. bedcov counts overlapping read mates twice.
+
+The exon view reads only the requested genes' exons from the BAM, so `single` and `batch` stay small unless you also ask for PoN ratios. On a machine with 4 GB of RAM:
+
 ```bash
-# Create a genes.txt file
-echo -e "BRCA1\nBRCA2\nTP53\nPTEN" > genes.txt
-
-# Run batch processing
-exscope batch sample.bam targets.bed \
-  --genes-file genes.txt \
-  -d batch_results/ \
-  --threads 8
+exscope batch sample.bam targets.bed --genes-file genes.txt -d out/ \
+  --depth-engine bedcov --plot-workers 1
 ```
 
-### Example 4: Whole Chromosome
-```bash
-exscope chromosome wgs.bam targets.bed \
-  -c chr17 \
-  -o chromosome_17.png \
-  --threads 4
-```
+## Output files
 
-## Output Files
+| Command | Files |
+|---|---|
+| `single` | `<output>` (image or HTML), `<output>.exons.tsv`; intermediate `*_coverage.regions.bed.gz` with `--view tracks` |
+| `batch` | `<gene>_exons.<fmt>`, `exon_coverage.tsv`, `batch_summary.txt` (tracks view: `<gene>_visualization.png`) |
+| `segment` | `<output>.html`, `<output>_segments.tsv` |
+| `reference` | `<output>.cnn` (TSV) |
+| any HTML | `plotly.min.js`, written once per folder. Keep it next to the HTML files; pages then work offline |
 
-### Single Gene Mode
-- **Visualization**: High-quality PNG/SVG/PDF with coverage tracks and annotations
-- **Coverage files**: Mosdepth outputs (`.regions.bed.gz`, `.summary.txt`)
-
-### Batch Mode
-- **Individual visualizations**: One PNG per gene in output directory
-- **Summary report**: `batch_summary.txt` with processing status and statistics
-
-### Chromosome Mode
-- **Chromosome-wide visualization**: Large-scale coverage plot
-- **Coverage files**: Whole-chromosome mosdepth outputs
-
-## Project Structure
-
-```
-exscope/
-├── cli.py                    # Command-line interface
-├── core/                     # Core functionality
-│   ├── annotations.py        # GTF/GFF/BED handling
-│   ├── bam_processor.py      # BAM/CRAM operations
-│   ├── batch_processor.py    # Batch processing
-│   └── coverage.py           # Coverage calculation
-├── visualizers/              # Visualization
-│   └── genomics_track.py     # pyGenomeTracks integration
-├── examples/                 # Example scripts
-├── tests/                    # Test suite
-└── setup.py                  # Installation config
-```
-
-## Algorithms and Tools
-
-ExScope integrates the following established bioinformatics tools:
-
-### 1. mosdepth
-**Purpose**: Fast BAM/CRAM coverage calculation  
-**Citation**: Pedersen BS, Quinlan AR. (2018) *mosdepth: quick coverage calculation for genomes and exomes*. Bioinformatics, 34(5), 867-868. [DOI: 10.1093/bioinformatics/btx699](https://doi.org/10.1093/bioinformatics/btx699)  
-**Features**: Per-base or per-region depth calculation, 10-20x faster than samtools depth, multi-threaded processing, low memory footprint  
-**GitHub**: [https://github.com/brentp/mosdepth](https://github.com/brentp/mosdepth)
-
-### 2. samtools
-**Purpose**: SAM/BAM/CRAM file manipulation  
-**Citation**: Li H, Handsaker B, Wysoker A, et al. (2009) *The Sequence Alignment/Map format and SAMtools*. Bioinformatics, 25(16), 2078-2079. [DOI: 10.1093/bioinformatics/btp352](https://doi.org/10.1093/bioinformatics/btp352)  
-**Features**: Industry-standard BAM/CRAM operations, read extraction and statistics, sorting, indexing, and format conversion  
-**Website**: [http://www.htslib.org/](http://www.htslib.org/)
-
-### 3. pyGenomeTracks
-**Purpose**: Publication-quality genome track visualization  
-**Citation**: Lopez-Delisle L, Rabbani L, Wolff J, et al. (2021) *pyGenomeTracks: reproducible plots for multivariate genomic datasets*. Bioinformatics, 37(3), 422-423. [DOI: 10.1093/bioinformatics/btaa692](https://doi.org/10.1093/bioinformatics/btaa692)  
-**Features**: Multiple track types (coverage, genes, variants), highly customizable visualizations, publication-ready quality  
-**GitHub**: [https://github.com/deeptools/pyGenomeTracks](https://github.com/deeptools/pyGenomeTracks)
-
-### 4. bedtools
-**Purpose**: Genomic interval operations  
-**Citation**: Quinlan AR, Hall IM. (2010) *BEDTools: a flexible suite of utilities for comparing genomic features*. Bioinformatics, 26(6), 841-842. [DOI: 10.1093/bioinformatics/btq033](https://doi.org/10.1093/bioinformatics/btq033)  
-**Website**: [https://bedtools.readthedocs.io/](https://bedtools.readthedocs.io/)
+**Per-exon table columns:** gene, sample, exon (or target) number, chrom, start, end (0-based, half-open), length, mean/median/min depth, `pct_ge_<N>x`, bases below threshold, `low_intervals` (1-based, inclusive), status, and log2 ratio when a PoN is given.
 
 ## Performance
 
-- **Coverage Calculation**: 10-20x faster than samtools depth (via mosdepth)
-- **Chromosome Plotting** (NEW OPTIMIZATION!): **400x faster** than previous version
-  - Old method: Minutes (thousands of individual traces)
-  - New method: **0.03-0.11 seconds** (bulk shape operations)
-  - Log transformation enables visibility without sacrificing speed
-- **Batch Processing**: Linear scaling with CPU cores
-- **Memory Usage**: Low memory footprint with streaming operations
-- **Typical Runtime**:
-  - Single gene: ~3-5 seconds
-  - Batch (10 genes): ~30 seconds with 4 threads
-  - Whole chromosome: ~10-15 seconds
-  - **Chromosome coverage analysis**: ~0.5-2 seconds (24 chromosomes)
-  - **Chromosome plot generation**: **0.03-0.11 seconds** (interactive HTML)
+Peak memory of the whole process tree, measured on an Ion Torrent BRCA panel BAM with a 284k-target exome BED:
 
-## License
+| Command | 1.3.0 | 1.4.0 |
+|---|---|---|
+| `batch`, 4 genes, `--threads 4` | 8.3 GB | 0.68 GB (0.21 GB with `--plot-workers 1`) |
+| `single` | 2.2 GB, 30 s | 0.19 GB, 6 s |
+| depth over the whole BED | 2.1 GB (mosdepth) | 7.5 MB (`--depth-engine bedcov`) |
 
-MIT License - See LICENSE file for details.
+## Python API
+
+```python
+from exscope import load_gene_coverage, AnnotationProcessor
+from exscope.visualizers import exon_view
+
+ann = AnnotationProcessor("targets.bed")
+gene = load_gene_coverage("sample.bam", ann.get_gene_regions("BRCA2"), "BRCA2", min_depth=20)
+print(gene.summary())
+gene.to_frame().to_csv("brca2.exons.tsv", sep="\t", index=False)
+exon_view.render(gene, "brca2.html")
+```
+
+## Project structure
+
+```
+exscope/
+├── cli.py                      # Command-line interface
+├── core/
+│   ├── annotations.py          # BED/GTF/GFF parsing and gene lookup
+│   ├── bam_processor.py        # samtools wrappers
+│   ├── batch_processor.py      # Multi-gene processing
+│   ├── chromosome_coverage.py  # Chromosome-level ratios, karyotype
+│   ├── cnv.py                  # Pool of Normals, log2 ratios, segmentation (experimental)
+│   ├── coverage.py             # Depth engines (mosdepth / samtools bedcov), build checks
+│   └── exon_coverage.py        # Per-exon, per-base depth model
+├── visualizers/
+│   ├── chromosome_plot.py      # Plotly chromosome / CNV profile figures
+│   ├── exon_view.py            # Exon view (matplotlib + Plotly)
+│   └── genomics_track.py       # pyGenomeTracks integration
+docs/                           # README figure and the script that generates it
+tests/                          # pytest suite with synthetic BAM fixtures
+```
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+The tests build small synthetic BAM and BED files (`tests/conftest.py`), so they need no external data. Tests that call samtools or mosdepth are skipped when those tools are missing.
+
+## Tools used
+
+- **mosdepth**: Pedersen BS, Quinlan AR. (2018) *mosdepth: quick coverage calculation for genomes and exomes*. Bioinformatics 34(5):867–868. [doi:10.1093/bioinformatics/btx699](https://doi.org/10.1093/bioinformatics/btx699)
+- **samtools**: Li H, et al. (2009) *The Sequence Alignment/Map format and SAMtools*. Bioinformatics 25(16):2078–2079. [doi:10.1093/bioinformatics/btp352](https://doi.org/10.1093/bioinformatics/btp352)
+- **pyGenomeTracks**: Lopez-Delisle L, et al. (2021) *pyGenomeTracks: reproducible plots for multivariate genomic datasets*. Bioinformatics 37(3):422–423. [doi:10.1093/bioinformatics/btaa692](https://doi.org/10.1093/bioinformatics/btaa692)
+- **bedtools**: Quinlan AR, Hall IM. (2010) *BEDTools: a flexible suite of utilities for comparing genomic features*. Bioinformatics 26(6):841–842. [doi:10.1093/bioinformatics/btq033](https://doi.org/10.1093/bioinformatics/btq033)
+- **pysam**: [github.com/pysam-developers/pysam](https://github.com/pysam-developers/pysam)
 
 ## Citation
 
-If you use ExScope in your research, please cite:
+If you use ExScope in your research, please cite the tools above and:
 
-1. **ExScope tool**:
-   ```
-   Khan T. (2024). ExScope: A genomic visualization tool integrating 
-   mosdepth, samtools, and pyGenomeTracks. 
-   GitHub: https://github.com/Taimoor-Khan-bt/exscope
-   ```
+```
+Khan T. ExScope: exon-level coverage visualisation for exome and panel sequencing.
+GitHub: https://github.com/Taimoor-Khan-bt/exscope
+```
 
-2. **Underlying tools** (please cite all):
-   - **mosdepth**: Pedersen BS, Quinlan AR. (2018) Bioinformatics, 34(5), 867-868.
-   - **samtools**: Li H, et al. (2009) Bioinformatics, 25(16), 2078-2079.
-   - **pyGenomeTracks**: Lopez-Delisle L, et al. (2021) Bioinformatics, 37(3), 422-423.
-   - **bedtools**: Quinlan AR, Hall IM. (2010) Bioinformatics, 26(6), 841-842.
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ## Contact
 
 - **Author**: Taimoor Khan
 - **Email**: taimoorkhan@scichores.com
-- **GitHub**: [https://github.com/Taimoor-Khan-bt/exscope](https://github.com/Taimoor-Khan-bt/exscope)
+- **GitHub**: [github.com/Taimoor-Khan-bt/exscope](https://github.com/Taimoor-Khan-bt/exscope)
 
-## Version History
-
-- **1.2.0** (2024-11-24):
-  - **MAJOR OPTIMIZATION**: 400x faster chromosome plotting (0.03s vs minutes)
-  - Logarithmic transformation for WES/targeted sequencing visibility
-  - Makes 0.01% coverage clearly visible on whole-chromosome scale
-  - Expected WES coverage baselines per chromosome (1-3% exon density)
-  - Bulk shape operations replacing thousands of individual traces
-  - Default output: optimized tracks only (1 file vs 3)
-  - `--all-plots` flag for comprehensive visualization suite
-  - Percentage-based fills with hover tooltips showing actual values
-  - Perfect for targeted sequencing and deletion detection
-
-- **1.1.0** (2024-11-18):
-  - Added chromosome coverage analysis with region tracking
-  - Genome browser-style chromosome track visualization
-  - Karyotype inference (XX, XY, X0, XXY, XYY, XXX)
-  - Publication-ready exports (PNG, PDF, SVG at 300+ DPI)
-  - Small region visibility enhancement with diamond markers
-  - Covered regions output (genomic coordinates)
-  - Partially sequenced chromosome detection
-
-- **1.0.0** (2024-11-17):
-  - Initial release
-  - Single gene, batch, and chromosome visualization modes
-  - Integration with mosdepth, samtools, pyGenomeTracks
-
-Current version: **1.2.0**
+Release history: see [CHANGELOG.md](CHANGELOG.md).

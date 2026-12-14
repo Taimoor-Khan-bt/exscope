@@ -107,8 +107,7 @@ def test_plot_validation():
         vis.plot(region)
     except Exception as e:
         # Only file not found errors are acceptable
-        assert "No such file" in str(e)
-
+        assert "No such file" in str(e) or "not found" in str(e).lower()
 
 # ============================================================================
 # Tests for Chromosome Coverage Visualization (v1.3.0+)

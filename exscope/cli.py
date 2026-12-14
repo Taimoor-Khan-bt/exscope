@@ -10,16 +10,25 @@ This module provides a user-friendly CLI for genomic visualization with support 
 
 import argparse
 import sys
+import tempfile
 import logging
 from pathlib import Path
 from typing import List
 
+import numpy as np
+
+from exscope import __version__
+
 from exscope.core.coverage import CoverageCalculator, SequencingType
 from exscope.core.batch_processor import BatchProcessor
 from exscope.visualizers.genomics_track import GenomeVisualizer, GenomicRegion
-from exscope.core.annotations import AnnotationProcessor
+from exscope.core.annotations import AnnotationProcessor, AnnotationFormat
+from exscope.core.exon_coverage import (DEFAULT_MIN_DEPTH, DEFAULT_MIN_EXON_LENGTH,
+                                        attach_log2, load_gene_coverage)
+from exscope.visualizers import exon_view
 from exscope.core.chromosome_coverage import ChromosomeCoverageAnalyzer, ChromosomeAnalysisResult
 from exscope.visualizers.chromosome_plot import ChromosomePlotter
+from exscope.core.cnv import CNVReferenceBuilder, CNVProcessor, CNVSegmenter
 
 
 def setup_logging(verbose: bool = False):
@@ -31,28 +40,162 @@ def setup_logging(verbose: bool = False):
     )
 
 
+def build_reference(args):
+    """Build a Pool of Normals reference."""
+    # Parse BAM files
+    if args.bams_file:
+        with open(args.bams_file) as f:
+            bam_files = [line.strip() for line in f if line.strip()]
+    else:
+        bam_files = args.bams
+        
+    logging.info(f"Building reference from {len(bam_files)} samples")
+    
+    try:
+        builder = CNVReferenceBuilder(
+            target_bed=args.annotation,
+            output_path=args.output,
+            threads=args.threads,
+            depth_engine=getattr(args, 'depth_engine', 'auto')
+        )
+        
+        builder.build_reference(
+            bam_files=bam_files,
+            reference_fasta=args.reference
+        )
+        
+        print(f"\n✓ Pool of Normals reference saved to: {args.output}")
+        print(f"  Targets: {args.annotation}")
+        print(f"  Normal samples processed: {len(bam_files)}")
+        
+    except Exception as e:
+        logging.error(f"Failed to build reference: {e}")
+        sys.exit(1)
+
+
+def run_segmentation(args):
+    """Run CNV segmentation and generate whole-genome profile."""
+    logging.info(f"Running CNV segmentation for: {args.bam}")
+    
+    try:
+        # 1. Calculate coverage
+        calculator = CoverageCalculator(
+            bam_path=args.bam,
+            seq_type=SequencingType.PANEL,
+            target_regions=args.annotation,
+            reference=args.reference,
+            threads=args.threads,
+            depth_engine=getattr(args, 'depth_engine', 'auto')
+        )
+        
+        out = Path(args.output)
+        output_prefix = str(out.with_name(out.stem + '_coverage'))
+        calculator.calculate_coverage(output_prefix)
+        coverage_df = calculator.load_coverage(output_prefix)
+        
+        # 2. Calculate Log2 Ratios
+        cnv_proc = CNVProcessor(args.pon_reference)
+        log2_df = cnv_proc.calculate_log2_ratios(coverage_df)
+        
+        # 3. Segment
+        segmenter = CNVSegmenter()
+        segments_df = segmenter.segment(log2_df)
+        
+        # 4. Save segments
+        segments_path = str(out.with_name(out.stem + '_segments.tsv'))
+        segments_df.to_csv(segments_path, sep='\t', index=False)
+        
+        # 5. Visualize
+        plotter = ChromosomePlotter(width=1600, height=800)
+        plotter.plot_cnv_profile(
+            log2_df=log2_df,
+            segments_df=segments_df,
+            output=args.output
+        )
+        
+        print(f"\n✓ CNV Segmentation complete!")
+        print(f"  Profile plot: {args.output}")
+        print(f"  Segments table: {segments_path}")
+        print(f"  Significant segments: {len(segments_df[np.abs(segments_df['log2']) > 0.4])}")
+        
+    except Exception as e:
+        import traceback
+        logging.error(f"Segmentation failed: {e}")
+        traceback.print_exc()
+        sys.exit(1)
+
+
+def _single_exon_view(args):
+    """Exon-centric view: depth read only for the gene's exons."""
+    annotation_proc = AnnotationProcessor(args.annotation)
+    intervals = annotation_proc.get_gene_regions(args.gene)
+    if not intervals:
+        raise ValueError(f"Gene {args.gene} not found in annotation file")
+    is_gene_model = annotation_proc.format != AnnotationFormat.BED
+
+    gene = load_gene_coverage(
+        args.bam, intervals, args.gene, reference=args.reference,
+        min_depth=args.min_depth, min_exon_length=args.min_exon_length,
+        label='Exon' if is_gene_model else 'Target')
+
+    if args.pon_reference:
+        if is_gene_model:
+            raise ValueError("--pon-reference needs the target BED used to build the reference, "
+                             "not a GTF/GFF")
+        # Ratios need whole-sample normalisation, so depth over all targets is required here
+        calculator = CoverageCalculator(
+            bam_path=args.bam, seq_type=SequencingType.PANEL, target_regions=args.annotation,
+            reference=args.reference, threads=args.threads, depth_engine=args.depth_engine)
+        with tempfile.TemporaryDirectory(prefix='exscope_') as tmp:
+            prefix = str(Path(tmp) / 'targets')
+            calculator.calculate_coverage(prefix)
+            cnv_proc = CNVProcessor(args.pon_reference)
+            all_log2 = cnv_proc.calculate_log2_ratios(calculator.load_coverage(prefix))
+        attach_log2(gene, all_log2, cnv_proc.ref_data)
+
+    out = exon_view.render(gene, args.output, dpi=args.dpi)
+    table_path = Path(args.output).with_suffix('.exons.tsv')
+    gene.to_frame().to_csv(table_path, sep='\t', index=False)
+
+    s = gene.summary()
+    print(f"\n✓ Exon view saved to: {out}")
+    print(f"  Per-{gene.label.lower()} table: {table_path}")
+    print(f"  {s['n_exons']} {gene.label.lower()}s · median {s['median_depth']:,.0f}× · "
+          f"{s['pct_at_min_depth']:.1f}% of bases ≥ {gene.min_depth}×")
+    if s['exons_fail'] or s['exons_partial']:
+        bad = [f"{e.number}" for e in gene.exons if e.status(gene.min_depth) != 'pass']
+        print(f"  Below {gene.min_depth}×: {gene.label.lower()}s {', '.join(bad)}")
+    if gene.has_log2:
+        vals = [e.log2_ratio for e in gene.exons if e.log2_ratio is not None]
+        print(f"  Mean log2 ratio: {np.nanmean(vals):+.2f}")
+
+
 def visualize_single_gene(args):
     """Visualize a single gene."""
     logging.info(f"Visualizing gene: {args.gene}")
-    
+
+    if getattr(args, 'view', 'exon') == 'exon':
+        try:
+            _single_exon_view(args)
+        except Exception as e:
+            logging.error(f"Failed to visualize gene: {e}")
+            sys.exit(1)
+        return
+
     try:
         # Initialize annotation processor
         annotation_proc = AnnotationProcessor(args.annotation)
         
         # Extract gene region
         gene_region = None
-        if hasattr(annotation_proc, 'bedtool') and annotation_proc.bedtool:
-            filtered = []
-            for entry in annotation_proc.bedtool:
-                if entry.name == args.gene or entry.name.startswith(f"{args.gene}_"):
-                    filtered.append(entry)
-            
-            if filtered:
-                gene_region = GenomicRegion(
-                    chrom=filtered[0].chrom,
-                    start=min(int(f.start) for f in filtered),
-                    end=max(int(f.end) for f in filtered)
-                )
+        filtered = annotation_proc.get_gene_regions(args.gene)
+        
+        if filtered:
+            gene_region = GenomicRegion(
+                chrom=filtered[0].chrom,
+                start=min(int(f.start) for f in filtered),
+                end=max(int(f.end) for f in filtered)
+            )
         
         if not gene_region:
             raise ValueError(f"Gene {args.gene} not found in annotation file")
@@ -65,21 +208,36 @@ def visualize_single_gene(args):
             seq_type=SequencingType.PANEL,
             target_regions=args.annotation,
             reference=args.reference,
-            threads=args.threads
+            threads=args.threads,
+            depth_engine=getattr(args, 'depth_engine', 'auto')
         )
         
         output_prefix = args.output.replace('.png', '_coverage')
         coverage_stats = calculator.calculate_coverage(output_prefix)
         gene_coverage = calculator.get_gene_coverage(output_prefix, args.gene)
         
+        # Calculate Log2Ratio if PoN reference is provided
+        log2_info = ""
+        if hasattr(args, 'pon_reference') and args.pon_reference:
+            cnv_proc = CNVProcessor(args.pon_reference)
+            # Normalise against the whole sample, then pick the gene's targets:
+            # normalising only the gene's rows would cancel a gene-wide deletion.
+            all_log2 = cnv_proc.calculate_log2_ratios(calculator.load_coverage(output_prefix))
+            gene_coverage = gene_coverage.merge(
+                all_log2[['chrom', 'start', 'end', 'log2_ratio', 'est_copy_number']],
+                on=['chrom', 'start', 'end'], how='left')
+            mean_log2 = gene_coverage['log2_ratio'].mean()
+            log2_info = f" (Log2R: {mean_log2:.2f})"
+        
         # Create visualization
         visualizer = GenomeVisualizer(dpi=args.dpi)
         
         coverage_file = Path(f"{output_prefix}.regions.bed.gz")
         if coverage_file.exists():
+            title = f"{args.gene} Coverage ({gene_coverage['coverage'].mean():.1f}x){log2_info}"
             visualizer.add_coverage_track(
                 coverage_file,
-                title=f"{args.gene} Coverage ({gene_coverage['coverage'].mean():.1f}x)"
+                title=title
             )
         
         visualizer.add_coverage_track(args.annotation, title="Target Regions", color="#1F78B4")
@@ -115,7 +273,13 @@ def visualize_batch(args):
             output_dir=args.output_dir,
             reference=args.reference,
             threads=args.threads,
-            dpi=args.dpi
+            dpi=args.dpi,
+            depth_engine=args.depth_engine,
+            plot_workers=args.plot_workers,
+            view=args.view,
+            output_format=args.format,
+            min_depth=args.min_depth,
+            min_exon_length=args.min_exon_length
         )
         
         results = processor.process_genes(genes, parallel=not args.no_parallel)
@@ -146,7 +310,8 @@ def visualize_chromosome(args):
             seq_type=SequencingType.PANEL,  # Use PANEL to work with target regions
             target_regions=args.annotation,
             reference=args.reference,
-            threads=args.threads
+            threads=args.threads,
+            depth_engine=getattr(args, 'depth_engine', 'auto')
         )
         
         output_prefix = args.output.replace('.png', '_coverage')
@@ -442,54 +607,88 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Visualize a single gene
+  # Exon view of one gene (PNG/PDF/SVG, or .html for interactive)
   exscope single sample.bam targets.bed -g BRCA1 -o brca1.png
-  
-  # Batch process multiple genes
+  exscope single sample.bam targets.bed -g BRCA1 -o brca1.html --min-depth 30
+
+  # Batch: one exon view per gene plus a combined exon_coverage.tsv
   exscope batch sample.bam targets.bed -g "BRCA1,BRCA2,TP53" -d output/
-  
-  # Visualize entire chromosome
+  exscope batch sample.bam targets.bed --genes-file genes.txt -d output/ --format html
+
+  # Low-memory machines: stream depth with samtools, plot one gene at a time
+  exscope batch sample.bam targets.bed -g BRCA1,BRCA2 -d output/ --depth-engine bedcov --plot-workers 1
+
+  # Previous pyGenomeTracks plot
+  exscope single sample.bam targets.bed -g BRCA1 -o brca1.png --view tracks
+
+  # Whole chromosome
   exscope chromosome sample.bam targets.bed -c chr17 -o chr17.png
-  
-  # WES chromosome coverage analysis (default: normalized depth ratio)
+
+  # Sex check / whole-chromosome aneuploidy screen
   exscope chromosome-coverage sample.bam -d chr_output/
-  
-  # WES clinical report with two-panel visualization
-  exscope chromosome-coverage sample.bam -d chr_output/ --plot-type clinical
-  
-  # Generate all plot types for comprehensive analysis
-  exscope chromosome-coverage sample.bam -d chr_output/ --all-plots
-  
-  # Compare multiple WES samples
   exscope chromosome-coverage --bams sample1.bam sample2.bam -d comparison/
-  
-  # Export publication-ready figures (HTML + PNG + PDF)
-  exscope chromosome-coverage sample.bam -d output/ --export-format html png pdf --dpi 300
-  
-  # Use genes from file
-  exscope batch sample.bam targets.bed --genes-file genes.txt -d output/
+
+  # Experimental: Pool of Normals, then log2 ratios
+  exscope reference targets.bed --bams-file normals.txt -o pon.cnn
+  exscope single sample.bam targets.bed -g BRCA1 -o brca1.png --pon-reference pon.cnn
+  exscope segment sample.bam targets.bed --pon-reference pon.cnn -o profile.html
         """
     )
     
-    parser.add_argument("-v", "--version", action="version", version="ExScope 1.3.0")
+    parser.add_argument("-v", "--version", action="version", version=f"ExScope {__version__}")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
     
     subparsers = parser.add_subparsers(dest='command', help='Command to execute')
     subparsers.required = True
     
+    # Reference (PoN) building
+    ref_parser = subparsers.add_parser('reference', help='[experimental] Build a Pool of Normals (PoN) reference')
+    ref_parser.add_argument('annotation', help='Target BED file (exome/panel)')
+    ref_group = ref_parser.add_mutually_exclusive_group(required=True)
+    ref_group.add_argument('--bams', nargs='+', help='List of normal BAM/CRAM files')
+    ref_group.add_argument('--bams-file', help='File containing BAM file paths')
+    ref_parser.add_argument('-o', '--output', required=True, help='Output reference path (.cnn)')
+    ref_parser.add_argument('--reference', help='Reference genome FASTA (for CRAM)')
+    ref_parser.add_argument('--threads', type=int, default=4, help='Number of threads')
+    ref_parser.add_argument('--depth-engine', choices=['auto', 'mosdepth', 'bedcov'], default='auto',
+                     help='Depth backend: mosdepth (fast, ~1-2 GB RAM), bedcov (low memory), auto (by free RAM)')
+    ref_parser.set_defaults(func=build_reference)
+    
+    # CNV Segmentation
+    seg_parser = subparsers.add_parser('segment', help='[experimental] Log2 ratios vs a PoN, segmentation and genome-wide profile')
+    seg_parser.add_argument('bam', help='Input BAM/CRAM file')
+    seg_parser.add_argument('annotation', help='Target BED file')
+    seg_parser.add_argument('--pon-reference', required=True, help='PoN reference file (.cnn)')
+    seg_parser.add_argument('-o', '--output', required=True, help='Output HTML plot path')
+    seg_parser.add_argument('--reference', help='Reference genome FASTA')
+    seg_parser.add_argument('--threads', type=int, default=4, help='Number of threads')
+    seg_parser.add_argument('--depth-engine', choices=['auto', 'mosdepth', 'bedcov'], default='auto',
+                     help='Depth backend: mosdepth (fast, ~1-2 GB RAM), bedcov (low memory), auto (by free RAM)')
+    seg_parser.set_defaults(func=run_segmentation)
+    
     # Single gene visualization
-    single_parser = subparsers.add_parser('single', help='Visualize a single gene')
+    single_parser = subparsers.add_parser('single', help='Exon view (or genomic tracks) of one gene')
     single_parser.add_argument('bam', help='Input BAM/CRAM file')
     single_parser.add_argument('annotation', help='Annotation file (BED/GTF/GFF)')
     single_parser.add_argument('-g', '--gene', required=True, help='Gene name to visualize')
-    single_parser.add_argument('-o', '--output', required=True, help='Output file (PNG/SVG/PDF)')
+    single_parser.add_argument('-o', '--output', required=True, help='Output file (.png/.pdf/.svg, or .html for the interactive exon view)')
+    single_parser.add_argument('--pon-reference', help='Pool of Normals reference file (.cnn) for Log2R calculation')
     single_parser.add_argument('--reference', help='Reference genome FASTA (for CRAM)')
     single_parser.add_argument('--dpi', type=int, default=100, help='Image resolution (default: 100)')
     single_parser.add_argument('--threads', type=int, default=4, help='Number of threads (default: 4)')
+    single_parser.add_argument('--depth-engine', choices=['auto', 'mosdepth', 'bedcov'], default='auto',
+                     help='Depth backend: mosdepth (fast, ~1-2 GB RAM), bedcov (low memory), auto (by free RAM)')
+    single_parser.add_argument('--view', choices=['exon', 'tracks'], default='exon',
+                     help='exon: collapsed-intron exon view (default); tracks: genomic pyGenomeTracks plot')
+    single_parser.add_argument('--min-depth', type=int, default=DEFAULT_MIN_DEPTH,
+                     help=f'Depth threshold for flagging bases/exons (default: {DEFAULT_MIN_DEPTH})')
+    single_parser.add_argument('--min-exon-length', type=int, default=DEFAULT_MIN_EXON_LENGTH,
+                     help='Drop annotation pieces shorter than this after merging (default: '
+                          f'{DEFAULT_MIN_EXON_LENGTH} bp)')
     single_parser.set_defaults(func=visualize_single_gene)
     
     # Batch processing
-    batch_parser = subparsers.add_parser('batch', help='Process multiple genes in batch')
+    batch_parser = subparsers.add_parser('batch', help='Exon views and a coverage table for many genes')
     batch_parser.add_argument('bam', help='Input BAM/CRAM file')
     batch_parser.add_argument('annotation', help='Annotation file (BED/GTF/GFF)')
     batch_group = batch_parser.add_mutually_exclusive_group(required=True)
@@ -500,6 +699,19 @@ Examples:
     batch_parser.add_argument('--dpi', type=int, default=100, help='Image resolution (default: 100)')
     batch_parser.add_argument('--threads', type=int, default=4, help='Number of parallel processes (default: 4)')
     batch_parser.add_argument('--no-parallel', action='store_true', help='Disable parallel processing')
+    batch_parser.add_argument('--depth-engine', choices=['auto', 'mosdepth', 'bedcov'], default='auto',
+                     help='Depth backend: mosdepth (fast, ~1-2 GB RAM), bedcov (low memory), auto (by free RAM)')
+    batch_parser.add_argument('--plot-workers', type=int, default=None,
+                              help='Concurrent plotting processes (default: fit to free RAM)')
+    batch_parser.add_argument('--view', choices=['exon', 'tracks'], default='exon',
+                     help='exon: collapsed-intron exon view (default); tracks: genomic pyGenomeTracks plot')
+    batch_parser.add_argument('--min-depth', type=int, default=DEFAULT_MIN_DEPTH,
+                     help=f'Depth threshold for flagging bases/exons (default: {DEFAULT_MIN_DEPTH})')
+    batch_parser.add_argument('--min-exon-length', type=int, default=DEFAULT_MIN_EXON_LENGTH,
+                     help='Drop annotation pieces shorter than this after merging (default: '
+                          f'{DEFAULT_MIN_EXON_LENGTH} bp)')
+    batch_parser.add_argument('--format', choices=['png', 'pdf', 'svg', 'html'], default='png',
+                              help='Exon view output format (default: png)')
     batch_parser.set_defaults(func=visualize_batch)
     
     # Chromosome visualization
@@ -511,11 +723,13 @@ Examples:
     chr_parser.add_argument('--reference', help='Reference genome FASTA (for CRAM)')
     chr_parser.add_argument('--dpi', type=int, default=100, help='Image resolution (default: 100)')
     chr_parser.add_argument('--threads', type=int, default=4, help='Number of threads (default: 4)')
+    chr_parser.add_argument('--depth-engine', choices=['auto', 'mosdepth', 'bedcov'], default='auto',
+                     help='Depth backend: mosdepth (fast, ~1-2 GB RAM), bedcov (low memory), auto (by free RAM)')
     chr_parser.set_defaults(func=visualize_chromosome)
     
     # Chromosome coverage analysis (deletion detection)
     chr_cov_parser = subparsers.add_parser('chromosome-coverage', 
-                                           help='Analyze chromosome-level coverage to detect deletions in WES data (lightweight)')
+                                           help='Chromosome-level depth ratios: sex check and whole-chromosome aneuploidy screen')
     chr_cov_parser.add_argument('bam', nargs='?', help='Input BAM/CRAM file (single sample mode)')
     bam_group = chr_cov_parser.add_mutually_exclusive_group()
     bam_group.add_argument('--bams', nargs='+', help='Multiple BAM files for comparison')
