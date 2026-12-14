@@ -8,6 +8,7 @@ ExScope turns exome and panel BAM/CRAM files into readable, per-exon coverage re
 
 ## Features
 
+- **Clinical exon numbering.** Exons are numbered as in the reporting transcript (MANE Select by default), and coverage gaps are given in HGVS notation, e.g. `c.4097-20_4185+20`.
 - **Exon view** for one gene or many:
   - collapsed introns, numbered exons, per-base depth, flagged low-coverage bases;
   - static PNG/PDF/SVG or interactive HTML (hover for coordinates, depth and the exact low-coverage intervals);
@@ -67,6 +68,9 @@ exscope --version
 # One gene, static image + per-exon table (brca1.exons.tsv)
 exscope single sample.bam targets.bed -g BRCA1 -o brca1.png
 
+# Number exons as in MANE Select; report gaps in c. notation; cover splice sites
+exscope single sample.bam targets.bed -g BRCA1 -o brca1.png --transcripts MANE.GRCh38.gtf.gz --padding 20
+
 # Many genes, interactive HTML, plus exon_coverage.tsv for all of them
 exscope batch sample.bam targets.bed --genes-file genes.txt -d report/ --format html
 ```
@@ -102,6 +106,8 @@ exscope single <BAM> <ANNOTATION> -g <GENE> -o <OUTPUT>
 | `--depth-engine` | `auto` | Depth backend, used for `--pon-reference` and `--view tracks` (see [Low-memory use](#low-memory-use)) |
 | `--reference FASTA` | – | Required for CRAM |
 | `--dpi`, `--threads` | 100, 4 | Image resolution; threads for depth calculation |
+
+Transcript numbering options (`single` and `batch`) are listed under [Clinical exon numbering](#clinical-exon-numbering).
 
 **Exon status** (exon row and table): **pass** means every base is ≥ threshold. **partial** (orange) means some bases are below it. **fail** (hatched vermilion) means more than half are below it, or the exon has no reads. Exons run 5′→3′ when the strand is known (GTF/GFF or a 6-column BED); otherwise they are drawn in genomic order.
 
@@ -165,6 +171,34 @@ Method:
 
 Build the reference and analyse samples with the same `--depth-engine`. The segmenter is a simple binary split on mean differences, not full CBS. Benchmarking against a truth set is planned for a later release.
 
+## Clinical exon numbering
+
+By default, exons are numbered in the order of the annotation intervals. For a capture BED, those are the kit's targets, not the exons of any transcript. Reports need the numbering of a reference transcript. In NM_007294.4, the large BRCA1 exon that older literature calls "exon 11" is exon 10, so numbering by targets can point a reader to the wrong exon.
+
+Give ExScope a GTF and it numbers exons as in one transcript:
+
+```bash
+exscope single sample.bam targets.bed -g BRCA1 -o brca1.png --transcripts MANE.GRCh38.v1.4.ensembl_genomic.gtf.gz --padding 20
+exscope batch  sample.bam targets.bed --genes-file genes.txt -d report/ --transcripts refseq.gtf.gz --padding 20
+exscope single sample.bam gencode.gtf.gz -g TP53 -o tp53.png            # a GTF annotation turns this on by itself
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--transcripts GTF` | – | Transcript models: the MANE, RefSeq or GENCODE GTF (`.gtf` or `.gtf.gz`). Used automatically when the annotation is a GTF |
+| `--transcript ID` | automatic | Use this transcript, e.g. `NM_007300.4`; the version is optional. For `batch`, give a comma-separated list |
+| `--region {cds,exon}` | `cds` | `cds`: the coding part of each exon, leaving out exons that are entirely UTR. `exon`: whole exons |
+| `--padding BP` | 0 | Intronic flank added to each exon; 20 covers the splice sites. Flanks of neighbouring exons never overlap |
+
+**Transcript choice:** `--transcript` if given, otherwise the transcript tagged MANE Select. Without one, ExScope uses an Ensembl-canonical or RefSeq Select tag, then the longest CDS, and prints a warning. Transcripts on the primary chromosomes take precedence over copies on alt contigs.
+
+**What you get:**
+- The transcript's own exon numbers in the figure and table. Untranslated exons are skipped with `--region cds`, so BRCA1 starts at exon 2.
+- `hgvs_region` for each exon (e.g. `c.671-20_4096+20`) and `low_intervals_hgvs` listing the bases below threshold in c. notation, for example `c.-19-1_-14`. Non-coding transcripts use n.
+- With a capture BED as the annotation, `pct_targeted` shows how much of each exon the kit targets. Exons the kit doesn't target are listed separately ("not in capture design"), so a design gap isn't mistaken for a sequencing failure.
+
+HGVS positions are checked against published exon boundaries: BRCA1 NM_007294.4 exon 10 = c.671_4096 and BRCA2 NM_000059.4 exon 11 = c.1910_6841. Reading a whole-genome GTF takes a few seconds; only the requested genes are kept in memory. GFF3 isn't supported for this; convert it with `gffread -T`.
+
 ## Low-memory use
 
 mosdepth is fast, but it reserves memory for the whole longest chromosome: about 1–2 GB for a human genome, however small the data. ExScope has two depth engines:
@@ -194,7 +228,10 @@ exscope batch sample.bam targets.bed --genes-file genes.txt -d out/ \
 | `reference` | `<output>.cnn` (TSV) |
 | any HTML | `plotly.min.js`, written once per folder. Keep it next to the HTML files; pages then work offline |
 
-**Per-exon table columns:** gene, sample, exon (or target) number, chrom, start, end (0-based, half-open), length, mean/median/min depth, `pct_ge_<N>x`, bases below threshold, `low_intervals` (1-based, inclusive), status, and log2 ratio when a PoN is given.
+**Per-exon table columns:**
+- Always: gene, sample, exon (or target) number, chrom, start, end (0-based, half-open), length, mean/median/min depth, `pct_ge_<N>x`, bases below threshold, `low_intervals` (1-based, inclusive), status.
+- Log2 ratio, when a PoN is given.
+- In transcript mode: `transcript`, `hgvs_region`, `low_intervals_hgvs`, and `pct_targeted` (with a capture BED).
 
 ## Performance
 

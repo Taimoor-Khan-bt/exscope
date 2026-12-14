@@ -14,6 +14,8 @@ from typing import Iterable, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from exscope.core.transcripts import (REGION_CDS, Transcript, overlap_fraction)
+
 DEFAULT_MIN_DEPTH = 20
 DEFAULT_MIN_EXON_LENGTH = 20
 
@@ -34,6 +36,7 @@ class Exon:
     depth: Optional[np.ndarray] = field(default=None, repr=False)
     log2_ratio: Optional[float] = None
     log2_spread: Optional[float] = None
+    pct_targeted: Optional[float] = None   # % of bases inside capture targets
 
     @property
     def length(self) -> int:
@@ -61,6 +64,10 @@ class GeneCoverage:
     exons: List[Exon]
     min_depth: int = DEFAULT_MIN_DEPTH
     label: str = 'Exon'          # 'Exon' for gene models, 'Target' for capture BEDs
+    transcript: Optional[Transcript] = None   # reporting transcript, when numbering follows one
+    transcript_reason: str = ''               # why it was chosen (e.g. 'MANE Select')
+    region_mode: str = ''                     # 'cds' or 'exon' (transcript mode only)
+    padding: int = 0
 
     @property
     def all_depth(self) -> np.ndarray:
@@ -95,6 +102,9 @@ class GeneCoverage:
             'exons_pass': statuses.count(STATUS_PASS),
             'exons_partial': statuses.count(STATUS_PARTIAL),
             'exons_fail': statuses.count(STATUS_FAIL),
+            'transcript': self.transcript.id if self.transcript else '',
+            'exons_not_targeted': [e.number for e in self.exons
+                                   if e.pct_targeted is not None and e.pct_targeted == 0],
         }
 
     def to_frame(self) -> pd.DataFrame:
@@ -103,9 +113,13 @@ class GeneCoverage:
         for e in self.exons:
             d = e.depth if e.depth is not None else np.zeros(0)
             low = d < self.min_depth
-            rows.append({
+            row = {
                 'gene': self.gene,
                 'sample': self.sample,
+            }
+            if self.transcript is not None:
+                row['transcript'] = self.transcript.id
+            row.update({
                 self.label.lower(): e.number,
                 'chrom': e.chrom,
                 'start': e.start,
@@ -120,18 +134,41 @@ class GeneCoverage:
                 'status': e.status(self.min_depth),
                 'log2_ratio': None if e.log2_ratio is None else round(float(e.log2_ratio), 3),
             })
+            if self.transcript is not None:
+                row['hgvs_region'] = self.transcript.hgvs_range(e.start, e.end)
+                row['low_intervals_hgvs'] = _low_intervals_hgvs(e, self.min_depth, self.transcript)
+            if e.pct_targeted is not None:
+                row['pct_targeted'] = round(e.pct_targeted, 1)
+            rows.append(row)
         return pd.DataFrame(rows)
+
+
+def _low_spans(exon: Exon, threshold: float) -> List[Tuple[int, int]]:
+    """0-based half-open genomic spans where depth < threshold."""
+    if exon.depth is None or not exon.depth.size:
+        return []
+    low = np.concatenate([[False], exon.depth < threshold, [False]])
+    edges = np.flatnonzero(np.diff(low.astype(np.int8)))
+    return [(exon.start + a, exon.start + b) for a, b in zip(edges[::2], edges[1::2])]
+
+
+def _join(parts: List[str], limit: int) -> str:
+    text = ','.join(parts[:limit])
+    return text + (f",+{len(parts) - limit} more" if len(parts) > limit else '')
 
 
 def _low_intervals(exon: Exon, threshold: float, limit: int = 5) -> str:
     """Genomic intervals (1-based, inclusive) where depth < threshold, as text."""
-    if exon.depth is None or not exon.depth.size:
-        return ''
-    low = np.concatenate([[False], exon.depth < threshold, [False]])
-    edges = np.flatnonzero(np.diff(low.astype(np.int8)))
-    spans = [(exon.start + a + 1, exon.start + b) for a, b in zip(edges[::2], edges[1::2])]
-    text = ','.join(f"{a}-{b}" if a != b else f"{a}" for a, b in spans[:limit])
-    return text + (f",+{len(spans) - limit} more" if len(spans) > limit else '')
+    spans = [(a + 1, b) for a, b in _low_spans(exon, threshold)]
+    return _join([f"{a}-{b}" if a != b else f"{a}" for a, b in spans], limit)
+
+
+def _low_intervals_hgvs(exon: Exon, threshold: float, transcript: Transcript, limit: int = 5) -> str:
+    """Low-depth intervals in HGVS c./n. notation, 5'->3'."""
+    spans = _low_spans(exon, threshold)
+    if transcript.strand == '-':
+        spans = spans[::-1]
+    return _join([transcript.hgvs_range(a, b) for a, b in spans], limit)
 
 
 def build_exons(intervals: Iterable, min_length: int = DEFAULT_MIN_EXON_LENGTH,
@@ -250,3 +287,31 @@ def load_gene_coverage(bam_path: Union[str, Path], intervals: Iterable, gene: st
     return GeneCoverage(gene=gene, sample=sample or Path(bam_path).stem.split('.')[0],
                         chrom=chrom, strand=strand, exons=exons,
                         min_depth=min_depth, label=label)
+
+
+def load_transcript_coverage(bam_path: Union[str, Path], transcript: Transcript, gene: str,
+                             sample: Optional[str] = None,
+                             reference: Optional[Union[str, Path]] = None,
+                             min_depth: int = DEFAULT_MIN_DEPTH,
+                             region: str = REGION_CDS, padding: int = 0,
+                             targets: Optional[Sequence[Tuple[int, int]]] = None,
+                             reason: str = '') -> GeneCoverage:
+    """Coverage of a reporting transcript's exons, numbered as in the transcript.
+
+    ``region`` is 'cds' (coding part of each exon; UTR-only exons dropped) or
+    'exon'; ``padding`` adds intronic flank (e.g. 20 for splice sites).
+    ``targets`` (merged capture intervals on the same contig) fill
+    ``pct_targeted`` so design gaps can be told apart from poor sequencing.
+    """
+    regions = transcript.regions(region, padding)
+    if not regions:
+        raise ValueError(f"{transcript.id} has no {region} regions")
+    exons = [Exon(number=n, chrom=transcript.chrom, start=s, end=e) for n, s, e in regions]
+    read_exon_depth(bam_path, exons, reference)
+    if targets is not None:
+        for e in exons:
+            e.pct_targeted = 100.0 * overlap_fraction(e.start, e.end, targets)
+    return GeneCoverage(gene=gene, sample=sample or Path(bam_path).stem.split('.')[0],
+                        chrom=transcript.chrom, strand=transcript.strand, exons=exons,
+                        min_depth=min_depth, label='Exon', transcript=transcript,
+                        transcript_reason=reason, region_mode=region, padding=padding)

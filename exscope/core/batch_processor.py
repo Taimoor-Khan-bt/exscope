@@ -38,6 +38,19 @@ def _render_exon_gene(bam_path: str, intervals: list, gene_name: str,
     return gene.summary(), gene.to_frame()
 
 
+def _render_transcript_gene(bam_path: str, transcript, gene_name: str, reference: Optional[str],
+                            min_depth: int, region: str, padding: int, targets, reason: str,
+                            output_file: str, dpi: int):
+    """Worker: one gene numbered by its reporting transcript. Returns (summary, table)."""
+    from exscope.core.exon_coverage import load_transcript_coverage
+    from exscope.visualizers import exon_view
+    gene = load_transcript_coverage(bam_path, transcript, gene_name, reference=reference,
+                                    min_depth=min_depth, region=region, padding=padding,
+                                    targets=targets, reason=reason)
+    exon_view.render(gene, output_file, dpi=dpi)
+    return gene.summary(), gene.to_frame()
+
+
 def _plot_gene(gene_name: str, region: GenomicRegion, coverage_file: str,
                annotation_path: str, output_file: str, dpi: int,
                mean_coverage: float) -> Optional[str]:
@@ -80,7 +93,11 @@ class BatchProcessor:
                  view: str = 'exon',
                  output_format: str = 'png',
                  min_depth: int = 20,
-                 min_exon_length: int = 20):
+                 min_exon_length: int = 20,
+                 transcripts: Optional[Union[str, Path]] = None,
+                 transcript_ids: Optional[List[str]] = None,
+                 region: str = 'cds',
+                 padding: int = 0):
         """Initialize batch processor.
         
         Args:
@@ -96,6 +113,11 @@ class BatchProcessor:
             output_format: Exon view format: png, pdf, svg or html
             min_depth: Depth threshold for flagging bases/exons (exon view)
             min_exon_length: Minimum merged exon length kept (exon view)
+            transcripts: GTF for transcript exon numbering (a GTF annotation is used
+                automatically); the transcript per gene is MANE Select when tagged
+            transcript_ids: Transcript IDs to use instead of the automatic choice
+            region: 'cds' or 'exon' regions of the transcript (transcript mode)
+            padding: Intronic flank added to each region (transcript mode)
         """
         if view not in ('exon', 'tracks'):
             raise ValueError(f"Unknown view '{view}'")
@@ -111,16 +133,27 @@ class BatchProcessor:
         self.output_format = output_format.lstrip('.').lower()
         self.min_depth = min_depth
         self.min_exon_length = min_exon_length
+        self.transcripts = transcripts
+        self.transcript_ids = list(transcript_ids or [])
+        self.region = region
+        self.padding = padding
         self._coverage_df = None
         
         # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
-        # Initialize annotation processor once for all genes
-        self.annotation_processor = AnnotationProcessor(self.annotation_path)
+        self._annotation_processor = None
         
         logging.info(f"Batch processor initialized with {threads} threads")
     
+    @property
+    def annotation_processor(self) -> AnnotationProcessor:
+        """Created on first use: transcript-numbered exon views never need it (and a
+        whole-genome GTF would otherwise be loaded into a gffutils database)."""
+        if self._annotation_processor is None:
+            self._annotation_processor = AnnotationProcessor(self.annotation_path)
+        return self._annotation_processor
+
     def extract_gene_regions(self, gene_names: List[str]) -> Dict[str, GenomicRegion]:
         """Extract genomic regions for multiple genes.
         
@@ -260,12 +293,20 @@ class BatchProcessor:
         genes requested. Writes one image per gene plus `exon_coverage.tsv`.
         """
         from exscope.core.annotations import AnnotationFormat
+        from exscope.core.transcripts import transcript_source
 
-        regions = self.annotation_processor.get_regions_for_genes(gene_names)
-        label = 'Target' if self.annotation_processor.format == AnnotationFormat.BED else 'Exon'
         results: List[Dict] = []
-        jobs = []
-        for gene_name in dict.fromkeys(gene_names):
+        jobs = []   # (gene, worker function, args, output path)
+        tx_path = transcript_source(self.annotation_path, self.transcripts)
+        if tx_path is not None:
+            label = 'Exon'
+            jobs = self._transcript_jobs(gene_names, tx_path, results)
+            gene_names_todo = []
+        else:
+            regions = self.annotation_processor.get_regions_for_genes(gene_names)
+            label = 'Target' if self.annotation_processor.format == AnnotationFormat.BED else 'Exon'
+            gene_names_todo = list(dict.fromkeys(gene_names))
+        for gene_name in gene_names_todo:
             ivs = regions.get(gene_name) or []
             if not ivs:
                 logging.warning(f"Gene {gene_name} not found in annotation")
@@ -276,10 +317,11 @@ class BatchProcessor:
             tuples = [(iv.chrom, int(iv.start), int(iv.end),
                        iv.strand if len(iv.fields) >= 6 else '.') for iv in ivs]
             output = self.output_dir / f"{gene_name}_exons.{self.output_format}"
-            jobs.append((gene_name, (str(self.bam_path), tuples, gene_name,
-                                     str(self.reference) if self.reference else None,
-                                     self.min_depth, self.min_exon_length, label,
-                                     str(output), self.dpi)))
+            jobs.append((gene_name, _render_exon_gene,
+                         (str(self.bam_path), tuples, gene_name,
+                          str(self.reference) if self.reference else None,
+                          self.min_depth, self.min_exon_length, label, str(output), self.dpi),
+                         str(output)))
 
         workers = self._plot_workers(len(jobs)) if parallel and jobs else 1
         logging.info(f"Rendering {len(jobs)} genes with {workers} process(es)")
@@ -300,11 +342,12 @@ class BatchProcessor:
                 'pct_at_min_depth': summary['pct_at_min_depth'],
                 'regions': summary['n_exons'],
                 'exons_below': summary['exons_fail'] + summary['exons_partial'],
+                'transcript': summary.get('transcript', ''),
             })
 
         if workers > 1:
             with ProcessPoolExecutor(max_workers=workers) as executor:
-                futures = {executor.submit(_render_exon_gene, *args): (g, args[7]) for g, args in jobs}
+                futures = {executor.submit(fn, *args): (g, out) for g, fn, args, out in jobs}
                 for future in as_completed(futures):
                     g, out = futures[future]
                     try:
@@ -312,11 +355,11 @@ class BatchProcessor:
                     except Exception as e:
                         _record(g, out, error=str(e))
         else:
-            for g, args in jobs:
+            for g, fn, args, out in jobs:
                 try:
-                    _record(g, args[7], outcome=_render_exon_gene(*args))
+                    _record(g, out, outcome=fn(*args))
                 except Exception as e:
-                    _record(g, args[7], error=str(e))
+                    _record(g, out, error=str(e))
 
         if tables:
             combined = pd.concat(tables, ignore_index=True)
@@ -330,6 +373,45 @@ class BatchProcessor:
         logging.info(f"Batch processing complete: {successful} successful, "
                      f"{len(results) - successful} failed")
         return results
+
+    def _transcript_jobs(self, gene_names: List[str], tx_path: Path, results: List[Dict]) -> list:
+        """Pick each gene's reporting transcript (one GTF pass) and build worker jobs."""
+        from exscope.core.transcripts import is_bed, read_targets, read_transcripts, select_transcript
+
+        genes = list(dict.fromkeys(gene_names))
+        logging.info(f"Reading transcripts from {tx_path.name}")
+        found = read_transcripts(tx_path, genes)
+        chosen = {}
+        for g in genes:
+            if not found.get(g):
+                logging.warning(f"Gene {g} not found in {tx_path.name}")
+                results.append({'gene': g, 'status': 'failed',
+                                'error': f'Gene not found in {tx_path.name}'})
+                continue
+            try:
+                tx, why = select_transcript(found[g], self.transcript_ids or None)
+            except ValueError as e:
+                results.append({'gene': g, 'status': 'failed', 'error': str(e)})
+                continue
+            if why != 'MANE Select' and why != 'requested':
+                logging.warning(f"{g}: no MANE Select transcript; using {tx.id} ({why})")
+            logging.info(f"{g}: {tx.id} ({why})")
+            chosen[g] = (tx, why)
+
+        targets = {}
+        if is_bed(self.annotation_path) and chosen:
+            targets = read_targets(self.annotation_path,
+                                   {g: (tx.chrom, tx.start - self.padding, tx.end + self.padding)
+                                    for g, (tx, _) in chosen.items()})
+        jobs = []
+        for g, (tx, why) in chosen.items():
+            output = self.output_dir / f"{g}_exons.{self.output_format}"
+            jobs.append((g, _render_transcript_gene,
+                         (str(self.bam_path), tx, g, str(self.reference) if self.reference else None,
+                          self.min_depth, self.region, self.padding,
+                          targets.get(g) if targets else None, why, str(output), self.dpi),
+                         str(output)))
+        return jobs
 
     def generate_summary_report(self, results: List[Dict], output_file: Optional[Path] = None):
         """Generate a summary report of batch processing results.
@@ -362,6 +444,8 @@ class BatchProcessor:
                     if 'pct_at_min_depth' in r:
                         line += (f", {r['pct_at_min_depth']:.1f}% bases >= {self.min_depth}x, "
                                  f"{r['exons_below']} below threshold")
+                    if r.get('transcript'):
+                        line += f" [{r['transcript']}]"
                     f.write(line + "\n")
                 f.write("\n")
             

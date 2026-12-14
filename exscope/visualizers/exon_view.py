@@ -87,11 +87,21 @@ def _strand_text(gene: GeneCoverage) -> str:
 def _titles(gene: GeneCoverage):
     s = gene.summary()
     title = gene.gene
-    subtitle = (f"{s['sample']}  ·  {s['region']}  ·  {s['n_exons']} "
-                f"{gene.label.lower()}s")
+    if gene.transcript is not None:
+        kind = 'coding exons' if gene.region_mode == 'cds' and gene.transcript.is_coding else 'exons'
+        pad = f" ±{gene.padding} bp" if gene.padding else ''
+        subtitle = (f"{s['sample']}  ·  {gene.transcript.describe()}  ·  {s['region']}  ·  "
+                    f"{s['n_exons']} {kind}{pad}")
+    else:
+        subtitle = (f"{s['sample']}  ·  {s['region']}  ·  {s['n_exons']} "
+                    f"{gene.label.lower()}s")
     stats = (f"Median {s['median_depth']:,.0f}×  ·  {s['pct_at_min_depth']:.1f}% of bases ≥ "
              f"{gene.min_depth}×  ·  {s['exons_pass']} pass  ·  {s['exons_partial']} partial  ·  "
              f"{s['exons_fail']} fail")
+    missing = s.get('exons_not_targeted') or []
+    if missing:
+        listed = ', '.join(map(str, missing[:6])) + (' …' if len(missing) > 6 else '')
+        stats += f"  ·  not in capture design: {gene.label.lower()} {listed}"
     return title, subtitle, stats
 
 
@@ -320,10 +330,14 @@ def render_html(gene: GeneCoverage, output: Union[str, Path], include_plotlyjs='
     table = gene.to_frame()
     pct_col = f'pct_ge_{thr}x'
     hover = [(f"<b>{gene.label} {r[gene.label.lower()]}</b> ({r['status']})<br>"
-              f"{r['chrom']}:{r['start'] + 1:,}-{r['end']:,} · {r['length']} bp<br>"
+              + (f"{r['hgvs_region']}<br>" if r.get('hgvs_region') else '')
+              + f"{r['chrom']}:{r['start'] + 1:,}-{r['end']:,} · {r['length']} bp<br>"
               f"mean {r['mean_depth']:,.0f}× · min {r['min_depth']:,}×<br>"
               f"{r[pct_col]:.1f}% ≥ {thr}×"
-              + (f"<br>below {thr}×: {r['low_intervals']}" if r['low_intervals'] else '')
+              + (f"<br>below {thr}×: {r.get('low_intervals_hgvs') or r['low_intervals']}"
+                 if r['low_intervals'] else '')
+              + (f"<br>{r['pct_targeted']:.0f}% inside capture targets"
+                 if r.get('pct_targeted') is not None else '')
               + (f"<br>log2 ratio {r['log2_ratio']:+.2f}" if r['log2_ratio'] is not None else ''))
              for _, r in table.iterrows()]
     fig.add_trace(go.Scatter(x=lay.centre, y=np.zeros(n), mode='text',

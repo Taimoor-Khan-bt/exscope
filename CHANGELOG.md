@@ -5,6 +5,28 @@ All notable changes to ExScope will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-15
+
+### Added
+
+- **Clinical exon numbering**: the exon view can number exons as in a reference transcript instead of in capture-target order.
+  - `--transcripts GTF` (MANE, RefSeq or GENCODE). It is on automatically when the annotation itself is a GTF.
+  - Transcript choice: `--transcript ID`, then MANE Select, then canonical tags, then the longest CDS. A warning is printed when MANE Select isn't available.
+  - `--region {cds,exon}` (default `cds`: the coding part of each exon, leaving out exons that are entirely UTR) and `--padding BP` for splice-site flanks.
+  - HGVS c./n. positions in the table and in HTML hovers: `hgvs_region` and `low_intervals_hgvs` (e.g. `c.-19-1_-14`), covering intronic, UTR and flanking positions on both strands.
+  - With a capture BED, `pct_targeted` shows design coverage per exon; untargeted exons are listed as "not in capture design".
+  - `batch` reads the GTF once for all genes and records the transcript in `exon_coverage.tsv` and `batch_summary.txt`.
+  - Checked against published boundaries: BRCA1 NM_007294.4 exon 10 = c.671_4096 and BRCA2 NM_000059.4 exon 11 = c.1910_6841.
+
+### Changed
+
+- **A GTF annotation now gives one transcript's exons** (MANE Select by default) instead of the union of every transcript.
+- **The GTF is never loaded into a gffutils database** in the exon view. It is streamed and pre-filtered with `grep`: about 3 s for the full RefSeq GTF, against minutes before.
+
+### Fixed
+
+- **Gzipped GTF annotations** (`.gtf.gz`) were rejected as an unsupported format.
+
 ## [1.4.0] - 2026-12-14
 
 ### Highlights
@@ -85,7 +107,7 @@ Peak memory of the whole process tree, on an Ion Torrent BRCA panel BAM with a 2
 ### Known limitations
 
 - Target BEDs without a strand column are drawn in genomic order. Use a 6-column BED or a GTF for 5′→3′ order.
-- Exon numbers are the order of the merged annotation intervals, not transcript (e.g. MANE) exon numbers. A GTF with several transcripts is merged into their union.
+- Exon numbers are the order of the merged annotation intervals, not transcript (e.g. MANE) exon numbers. A GTF with several transcripts is merged into their union. *(Fixed in 1.5.0: `--transcripts`.)*
 - PoN references and test samples should use the same `--depth-engine`. bedcov counts overlapping read mates twice; a warning is printed on mismatch.
 - `.cnn` references from pre-release development builds (no `reliable` column) are loaded with a warning; rebuild them with `exscope reference`.
 

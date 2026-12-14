@@ -24,8 +24,11 @@ from exscope.core.batch_processor import BatchProcessor
 from exscope.visualizers.genomics_track import GenomeVisualizer, GenomicRegion
 from exscope.core.annotations import AnnotationProcessor, AnnotationFormat
 from exscope.core.exon_coverage import (DEFAULT_MIN_DEPTH, DEFAULT_MIN_EXON_LENGTH,
+                                        load_transcript_coverage,
                                         attach_log2, load_gene_coverage)
 from exscope.visualizers import exon_view
+from exscope.core.transcripts import (is_bed, read_targets, read_transcripts,
+                                      select_transcript, transcript_source)
 from exscope.core.chromosome_coverage import ChromosomeCoverageAnalyzer, ChromosomeAnalysisResult
 from exscope.visualizers.chromosome_plot import ChromosomePlotter
 from exscope.core.cnv import CNVReferenceBuilder, CNVProcessor, CNVSegmenter
@@ -127,19 +130,38 @@ def run_segmentation(args):
 
 def _single_exon_view(args):
     """Exon-centric view: depth read only for the gene's exons."""
-    annotation_proc = AnnotationProcessor(args.annotation)
-    intervals = annotation_proc.get_gene_regions(args.gene)
-    if not intervals:
-        raise ValueError(f"Gene {args.gene} not found in annotation file")
-    is_gene_model = annotation_proc.format != AnnotationFormat.BED
+    tx_path = transcript_source(args.annotation, args.transcripts)
 
-    gene = load_gene_coverage(
-        args.bam, intervals, args.gene, reference=args.reference,
-        min_depth=args.min_depth, min_exon_length=args.min_exon_length,
-        label='Exon' if is_gene_model else 'Target')
+    if tx_path is not None:
+        # Numbering and HGVS positions follow one reporting transcript (MANE Select by default)
+        found = read_transcripts(tx_path, [args.gene]).get(args.gene)
+        if not found:
+            raise ValueError(f"Gene {args.gene} not found in {tx_path.name}")
+        tx, why = select_transcript(found, args.transcript)
+        if why not in ('MANE Select', 'requested'):
+            logging.warning(f"No MANE Select transcript for {args.gene}; using {tx.id} ({why}). "
+                            "Pass --transcript to choose another.")
+        targets = None
+        if is_bed(args.annotation):
+            targets = read_targets(args.annotation, {'g': (tx.chrom, tx.start - args.padding,
+                                                           tx.end + args.padding)})['g']
+        gene = load_transcript_coverage(
+            args.bam, tx, args.gene, reference=args.reference, min_depth=args.min_depth,
+            region=args.region, padding=args.padding, targets=targets, reason=why)
+    else:
+        if args.transcript:
+            raise ValueError("--transcript needs a GTF: pass --transcripts <file.gtf>")
+        annotation_proc = AnnotationProcessor(args.annotation)
+        intervals = annotation_proc.get_gene_regions(args.gene)
+        if not intervals:
+            raise ValueError(f"Gene {args.gene} not found in annotation file")
+        gene = load_gene_coverage(
+            args.bam, intervals, args.gene, reference=args.reference,
+            min_depth=args.min_depth, min_exon_length=args.min_exon_length,
+            label='Target' if annotation_proc.format == AnnotationFormat.BED else 'Exon')
 
     if args.pon_reference:
-        if is_gene_model:
+        if not is_bed(args.annotation):
             raise ValueError("--pon-reference needs the target BED used to build the reference, "
                              "not a GTF/GFF")
         # Ratios need whole-sample normalisation, so depth over all targets is required here
@@ -160,11 +182,16 @@ def _single_exon_view(args):
     s = gene.summary()
     print(f"\n✓ Exon view saved to: {out}")
     print(f"  Per-{gene.label.lower()} table: {table_path}")
+    if gene.transcript is not None:
+        print(f"  Transcript: {gene.transcript.describe()} [{gene.transcript_reason}]")
     print(f"  {s['n_exons']} {gene.label.lower()}s · median {s['median_depth']:,.0f}× · "
           f"{s['pct_at_min_depth']:.1f}% of bases ≥ {gene.min_depth}×")
     if s['exons_fail'] or s['exons_partial']:
         bad = [f"{e.number}" for e in gene.exons if e.status(gene.min_depth) != 'pass']
         print(f"  Below {gene.min_depth}×: {gene.label.lower()}s {', '.join(bad)}")
+    if s['exons_not_targeted']:
+        print(f"  Not in capture design: {gene.label.lower()}s "
+              f"{', '.join(map(str, s['exons_not_targeted']))}")
     if gene.has_log2:
         vals = [e.log2_ratio for e in gene.exons if e.log2_ratio is not None]
         print(f"  Mean log2 ratio: {np.nanmean(vals):+.2f}")
@@ -279,7 +306,11 @@ def visualize_batch(args):
             view=args.view,
             output_format=args.format,
             min_depth=args.min_depth,
-            min_exon_length=args.min_exon_length
+            min_exon_length=args.min_exon_length,
+            transcripts=args.transcripts,
+            transcript_ids=[t.strip() for t in args.transcript.split(',')] if args.transcript else None,
+            region=args.region,
+            padding=args.padding,
         )
         
         results = processor.process_genes(genes, parallel=not args.no_parallel)
@@ -600,6 +631,27 @@ def generate_text_report(result, output_path: Path):
         f.write("\n" + "=" * 80 + "\n")
 
 
+def _add_transcript_args(parser, batch: bool):
+    """Options for numbering exons by a reporting transcript (exon view)."""
+    g = parser.add_argument_group(
+        'transcript numbering (exon view)',
+        'Number exons as in a reference transcript (MANE Select by default) and report '
+        'positions in HGVS c. notation. Used automatically when ANNOTATION is a GTF; with a '
+        'capture BED as ANNOTATION, pass --transcripts and the BED is shown as design coverage.')
+    g.add_argument('--transcripts', metavar='GTF',
+                   help='GTF with transcript models (MANE, RefSeq or GENCODE; .gtf or .gtf.gz)')
+    g.add_argument('--transcript', metavar='ID',
+                   help=('Transcript ID(s), comma-separated, used instead of the automatic choice '
+                         '(version optional)') if batch else
+                        'Transcript ID to use instead of the automatic choice (version optional), '
+                        'e.g. NM_007294.4')
+    g.add_argument('--region', choices=['cds', 'exon'], default='cds',
+                   help='cds: coding part of each exon, UTR-only exons dropped (default); '
+                        'exon: whole exons')
+    g.add_argument('--padding', type=int, default=0, metavar='BP',
+                   help='Intronic flank added to each exon, e.g. 20 for splice sites (default: 0)')
+
+
 def main():
     """Main entry point for ExScope CLI."""
     parser = argparse.ArgumentParser(
@@ -685,6 +737,7 @@ Examples:
     single_parser.add_argument('--min-exon-length', type=int, default=DEFAULT_MIN_EXON_LENGTH,
                      help='Drop annotation pieces shorter than this after merging (default: '
                           f'{DEFAULT_MIN_EXON_LENGTH} bp)')
+    _add_transcript_args(single_parser, batch=False)
     single_parser.set_defaults(func=visualize_single_gene)
     
     # Batch processing
@@ -712,6 +765,7 @@ Examples:
                           f'{DEFAULT_MIN_EXON_LENGTH} bp)')
     batch_parser.add_argument('--format', choices=['png', 'pdf', 'svg', 'html'], default='png',
                               help='Exon view output format (default: png)')
+    _add_transcript_args(batch_parser, batch=True)
     batch_parser.set_defaults(func=visualize_batch)
     
     # Chromosome visualization
