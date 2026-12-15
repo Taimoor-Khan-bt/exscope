@@ -5,6 +5,12 @@ All notable changes to ExScope will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+
+- **`exscope.visualizers.templates`** (`create_coverage_view`, `create_genes_and_coverage`, `create_full_view`): unused helpers. Use `GenomeVisualizer` directly.
+
 ## [1.5.0] - 2026-12-15
 
 ### Added
