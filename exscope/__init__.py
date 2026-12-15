@@ -8,7 +8,7 @@ from .core.transcripts import Transcript, read_transcripts, select_transcript
 from .core.cnv import CNVReferenceBuilder, CNVProcessor, CNVSegmenter
 from .visualizers.genomics_track import GenomeVisualizer, TrackConfig, GenomicRegion
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 __all__ = [
     'AnnotationProcessor',

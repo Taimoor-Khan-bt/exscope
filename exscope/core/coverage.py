@@ -7,12 +7,15 @@ with support for different NGS data types (WGS, WES, targeted panels) and output
 import gzip
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 import logging
 import pandas as pd
 from typing import Optional, Union, Dict, List
 import numpy as np
 from enum import Enum
+
+from exscope.core.contigs import contig_map
 
 class SequencingType(Enum):
     """Types of NGS sequencing."""
@@ -137,6 +140,7 @@ class CoverageCalculator:
         self.target_regions = Path(target_regions) if target_regions else None
         self.reference = Path(reference) if reference else None
         self.threads = threads
+        self._contig_renames: Dict[str, str] = {}   # BED name -> BAM name, where they differ
         self._validate_files()
         
     def _validate_files(self):
@@ -157,52 +161,67 @@ class CoverageCalculator:
             if not self.target_regions.exists():
                 raise FileNotFoundError(f"Target regions file not found: {self.target_regions}")
             
-            # Check for chromosome naming mismatch (e.g., 'chr1' vs '1')
-            self._check_chromosome_naming()
-    
-    def _check_chromosome_naming(self):
-        """Check for potential chromosome naming mismatch between BAM and BED."""
+            self._contig_renames = self._match_contigs()
+
+    def _match_contigs(self) -> Dict[str, str]:
+        """{BED contig: BAM contig} for names that differ only in style ('chrX' vs 'X')."""
         try:
-            # Get chromosomes from BAM header
-            bam_header = subprocess.run(
-                ['samtools', 'view', '-H', str(self.bam_path)],
-                capture_output=True, text=True, check=True
-            )
-            bam_chroms = set()
-            for line in bam_header.stdout.splitlines():
-                if line.startswith('@SQ'):
-                    for part in line.split('\t'):
-                        if part.startswith('SN:'):
-                            bam_chroms.add(part[3:])
-            
-            if not bam_chroms:
-                return  # Header might be missing or non-standard
-                
-            # Get a sample chromosome from BED file
-            # Use awk to avoid reading the whole file if it's large
-            opener = gzip.open if str(self.target_regions).endswith('.gz') else open
-            bed_chrom = ''
-            with opener(self.target_regions, 'rt') as fh:
-                for line in fh:
-                    if line.strip() and not line.startswith(('#', 'track', 'browser')):
-                        bed_chrom = line.split('\t')[0].strip()
-                        break
-            
-            if not bed_chrom:
-                return
-                
-            # Check for common mismatches
-            if bed_chrom.startswith('chr') and not any(c.startswith('chr') for c in bam_chroms):
-                logging.warning(f"Naming Mismatch: BED uses '{bed_chrom}' but BAM header has no 'chr' prefixes (e.g., '1').")
-                logging.warning("This will cause empty results in mosdepth. Consider updating your BED file.")
-            elif not bed_chrom.startswith('chr') and any(c.startswith('chr') for c in bam_chroms):
-                logging.warning(f"Naming Mismatch: BED uses '{bed_chrom}' but BAM header uses 'chr' prefixes (e.g., 'chr1').")
-                logging.warning("This will cause empty results in mosdepth. Consider updating your BED file.")
-                
+            import pysam
+            with pysam.AlignmentFile(str(self.bam_path), check_sq=False,
+                                     reference_filename=str(self.reference) if self.reference else None) as bam:
+                bam_names = set(bam.references)
         except Exception as e:
-            # Non-critical check, don't fail if samtools or awk is missing
-            logging.debug(f"Chromosome naming check skipped: {e}")
-                
+            logging.debug(f"Contig matching skipped: {e}")
+            return {}
+        opener = gzip.open if str(self.target_regions).endswith('.gz') else open
+        with opener(self.target_regions, 'rt') as fh:
+            bed_names = {line.split('\t', 1)[0].strip() for line in fh
+                         if line.strip() and not line.startswith(('#', 'track', 'browser'))}
+        if not bam_names or not bed_names:
+            return {}
+        matched = contig_map(bed_names, bam_names)
+        if not matched:
+            logging.warning(f"No chromosome name in {self.target_regions.name} "
+                            f"(e.g. '{min(bed_names)}') matches the BAM (e.g. '{min(bam_names)}').")
+        renames = {bed: bam for bed, bam in matched.items() if bed != bam}
+        if renames:
+            bed, bam = min(renames.items())
+            logging.info(f"BED and BAM name chromosomes differently ('{bed}' vs '{bam}'); "
+                         "matched automatically.")
+        return renames
+
+    def _bed_with_bam_names(self, folder: str) -> Path:
+        """Copy of the target BED that uses the BAM's chromosome names."""
+        out_path = Path(folder) / 'targets.bed'
+        opener = gzip.open if str(self.target_regions).endswith('.gz') else open
+        with opener(self.target_regions, 'rt') as fh, open(out_path, 'w') as out:
+            for line in fh:
+                chrom, tab, rest = line.partition('\t')
+                out.write(self._contig_renames.get(chrom, chrom) + tab + rest)
+        return out_path
+
+    def _restore_bed_names(self, output_prefix: str):
+        """Rewrite the regions file (and its index) with the BED's own chromosome names."""
+        import pysam
+        back = {bam: bed for bed, bam in self._contig_renames.items()}
+        gz_path = Path(f"{output_prefix}.regions.bed.gz")
+        text_path = gz_path.with_suffix('')
+        with gzip.open(gz_path, 'rt') as fh, open(text_path, 'w') as out:
+            for line in fh:
+                chrom, tab, rest = line.partition('\t')
+                out.write(back.get(chrom, chrom) + tab + rest)
+        Path(f"{gz_path}.csi").unlink(missing_ok=True)   # index of the old file
+        self._compress_and_index(pysam, text_path)
+
+    @staticmethod
+    def _compress_and_index(pysam, text_path: Path):
+        """bgzip (+ tabix index when the BED is sorted), like mosdepth's output."""
+        try:
+            pysam.tabix_index(str(text_path), preset='bed', force=True)
+        except Exception:
+            pysam.tabix_compress(str(text_path), f"{text_path}.gz", force=True)
+            text_path.unlink(missing_ok=True)
+
     def calculate_coverage(self, output_prefix: str, window_size: Optional[int] = None,
                          min_coverage: int = 20) -> Dict:
         """Calculate coverage using mosdepth with sequencing type-specific settings.
@@ -215,9 +234,19 @@ class CoverageCalculator:
         Returns:
             Dictionary with coverage statistics
         """
+        if self._contig_renames:
+            with tempfile.TemporaryDirectory(prefix='exscope_') as tmp:
+                self._run_engine(output_prefix, window_size, self._bed_with_bam_names(tmp))
+            self._restore_bed_names(output_prefix)
+        else:
+            self._run_engine(output_prefix, window_size, self.target_regions)
+        return self._analyze_coverage(output_prefix, min_coverage)
+
+    def _run_engine(self, output_prefix: str, window_size: Optional[int], bed: Optional[Path]):
+        """Run the chosen depth engine on ``bed`` (its names must be the BAM's)."""
         if self.depth_engine == 'bedcov':
-            self._run_bedcov(output_prefix)
-            return self._analyze_coverage(output_prefix, min_coverage)
+            self._run_bedcov(output_prefix, bed)
+            return
 
         cmd = ['mosdepth', '-n', '-t', str(self.threads)]
         
@@ -228,7 +257,7 @@ class CoverageCalculator:
             cmd.extend(['-w', str(window_size)])
         else:
             # For WES/Panel, use target regions and per-base coverage
-            cmd.extend(['-b', str(self.target_regions)])
+            cmd.extend(['-b', str(bed)])
             
         if self.reference:
             cmd.extend(['-f', str(self.reference)])
@@ -237,11 +266,10 @@ class CoverageCalculator:
         
         try:
             subprocess.run(cmd, check=True, capture_output=True)
-            return self._analyze_coverage(output_prefix, min_coverage)
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to calculate coverage: {e.stderr.decode()}")
             
-    def _run_bedcov(self, output_prefix: str):
+    def _run_bedcov(self, output_prefix: str, bed: Path):
         """Per-target mean depth with `samtools bedcov`, streamed to disk.
 
         Writes `{prefix}.regions.bed.gz` in the same layout as mosdepth
@@ -256,7 +284,7 @@ class CoverageCalculator:
         cmd = ['samtools', 'bedcov']
         if self.reference:
             cmd.extend(['--reference', str(self.reference)])
-        cmd.extend([str(self.target_regions), str(self.bam_path)])
+        cmd.extend([str(bed), str(self.bam_path)])
 
         text_path = Path(f"{output_prefix}.regions.bed")
         n = 0
@@ -276,14 +304,8 @@ class CoverageCalculator:
                 text_path.unlink(missing_ok=True)
                 raise RuntimeError(f"samtools bedcov failed: {stderr.strip()}")
 
-        # bgzip (+ tabix index when the BED is sorted), like mosdepth's output
-        gz_path = Path(f"{text_path}.gz")
-        try:
-            pysam.tabix_index(str(text_path), preset='bed', force=True)
-        except Exception:
-            pysam.tabix_compress(str(text_path), str(gz_path), force=True)
-            text_path.unlink(missing_ok=True)
-        logging.debug(f"bedcov: wrote {n} regions to {gz_path}")
+        self._compress_and_index(pysam, text_path)
+        logging.debug(f"bedcov: wrote {n} regions to {text_path}.gz")
 
     def _analyze_coverage(self, output_prefix: str, min_coverage: int) -> Dict:
         """Analyze coverage results and generate statistics.
@@ -352,7 +374,8 @@ class CoverageCalculator:
 
             # Targets running off the end of a BAM contig are a sure sign
             over = coverage_data.groupby('chrom', observed=True)['end'].max()
-            beyond = [c for c, e in over.items() if c in lengths and e > lengths[c]]
+            in_bam = contig_map(over.index, lengths)
+            beyond = [c for c, e in over.items() if c in in_bam and e > lengths[in_bam[c]]]
 
             if beyond:
                 logging.warning(f"Targets extend past the end of BAM contigs {beyond[:5]}: "

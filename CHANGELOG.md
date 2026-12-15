@@ -5,7 +5,16 @@ All notable changes to ExScope will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.1] - 2026-12-15
+
+### Added
+
+- **Automatic chromosome-name matching**: BAM, BED, GTF and Pool of Normals files can mix `chrX` and `X` styles (and `chrM`, `M`, `MT`) in every command. Output keeps the names used in the annotation. `chromosome -c` accepts either style.
+
+### Fixed
+
+- **`chromosome-coverage` on BAMs without the `chr` prefix** reported success with 0× on every chromosome. It now reads them correctly, and stops with an error if it recognises none of the BAM's chromosome names.
+- **`reference --depth-engine bedcov`** left hidden `.tbi` index files next to the output.
 
 ### Removed
 

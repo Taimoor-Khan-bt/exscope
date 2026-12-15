@@ -14,6 +14,7 @@ from typing import Iterable, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from exscope.core.contigs import contig_key, resolve_contig
 from exscope.core.transcripts import (REGION_CDS, Transcript, overlap_fraction)
 
 DEFAULT_MIN_DEPTH = 20
@@ -240,12 +241,13 @@ def read_exon_depth(bam_path: Union[str, Path], exons: Sequence[Exon],
     import pysam
     with pysam.AlignmentFile(str(bam_path),
                              reference_filename=str(reference) if reference else None) as bam:
-        contigs = set(bam.references)
+        names = {c: resolve_contig(c, bam.references) for c in {e.chrom for e in exons}}
         for exon in exons:
-            if exon.chrom not in contigs:
+            contig = names[exon.chrom]     # 'chrX' in the annotation may be 'X' in the BAM
+            if contig is None:
                 raise ValueError(f"Contig {exon.chrom} is not in {bam_path} "
-                                 "(check chr naming / genome build)")
-            acgt = bam.count_coverage(exon.chrom, exon.start, exon.end,
+                                 f"(its contigs look like {', '.join(bam.references[:3])})")
+            acgt = bam.count_coverage(contig, exon.start, exon.end,
                                       quality_threshold=0, read_callback='all')
             exon.depth = np.sum(np.asarray(acgt, dtype=np.float32), axis=0)
 
@@ -257,7 +259,8 @@ def attach_log2(gene: GeneCoverage, log2_df: pd.DataFrame,
     ``log2_df`` holds per-target ratios from CNVProcessor.calculate_log2_ratios;
     targets are matched to exons by overlap.
     """
-    rows = log2_df[log2_df['chrom'] == gene.chrom]
+    key = contig_key(gene.chrom)
+    rows = log2_df[log2_df['chrom'].astype(str).map(contig_key) == key]
     rows = rows[(rows['end'] > gene.start) & (rows['start'] < gene.end)]
     spread = None
     if reference_df is not None and 'spread' in reference_df.columns:

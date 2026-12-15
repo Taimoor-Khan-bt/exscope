@@ -27,6 +27,7 @@ from exscope.core.exon_coverage import (DEFAULT_MIN_DEPTH, DEFAULT_MIN_EXON_LENG
                                         load_transcript_coverage,
                                         attach_log2, load_gene_coverage)
 from exscope.visualizers import exon_view
+from exscope.core.contigs import resolve_contig
 from exscope.core.transcripts import (is_bed, read_targets, read_transcripts,
                                       select_transcript, transcript_source)
 from exscope.core.chromosome_coverage import ChromosomeCoverageAnalyzer, ChromosomeAnalysisResult
@@ -352,6 +353,11 @@ def visualize_chromosome(args):
         visualizer = GenomeVisualizer(dpi=args.dpi)
         
         coverage_file = Path(f"{output_prefix}.regions.bed.gz")
+        # Accept '-c X' for a BED that says 'chrX', and the reverse
+        chromosome = resolve_contig(args.chromosome,
+                                    calculator.load_coverage(output_prefix)['chrom'].astype(str).unique())
+        if chromosome is None:
+            raise ValueError(f"No targets on chromosome {args.chromosome} in {args.annotation}")
         if coverage_file.exists():
             visualizer.add_coverage_track(
                 coverage_file,
@@ -361,7 +367,7 @@ def visualize_chromosome(args):
         # Add annotation track to show target regions
         visualizer.add_coverage_track(args.annotation, title="Target Regions", color="#1F78B4")
         
-        visualizer.plot_chromosome(args.chromosome, output=args.output, width=60, height_per_track=2)
+        visualizer.plot_chromosome(chromosome, output=args.output, width=60, height_per_track=2)
         
         print(f"\n✓ Chromosome visualization saved to: {args.output}")
         print(f"  Mean coverage: {coverage_stats.get('mean_coverage', 0):.1f}x")

@@ -15,6 +15,8 @@ import numpy as np
 from dataclasses import dataclass
 from enum import Enum
 
+from exscope.core.contigs import contig_map
+
 
 class ChromosomeStatus(Enum):
     """Status of chromosome coverage."""
@@ -181,6 +183,12 @@ class ChromosomeCoverageAnalyzer:
             }
             
             bam = pysam.AlignmentFile(str(self.bam_path))
+            # Results are labelled 'chr1'...; the BAM may call the same contig '1'
+            bam_names = contig_map(chromosomes, bam.references)
+            if not bam_names:
+                raise ValueError(f"None of the expected chromosomes ({chromosomes[0]}, ...) is in "
+                                 f"{self.bam_path.name}; its contigs look like "
+                                 f"{', '.join(bam.references[:3])}")
             summary_data = []
             covered_regions = {}  # Store covered regions for visualization
             
@@ -190,7 +198,7 @@ class ChromosomeCoverageAnalyzer:
                     # (Previously every read was held in a list and every covered
                     # position in a Python set - several GB for an exome.)
                     num_covered_bases, aligned_bases, regions = self._stream_covered_regions(
-                        bam, chrom, max_gap=1000)
+                        bam, bam_names.get(chrom, chrom), max_gap=1000)
 
                     if num_covered_bases == 0:
                         # No coverage - chromosome not sequenced

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
+from exscope.core.contigs import contig_key
+
 _ATTR = re.compile(r'(\S+) "([^"]*)"')
 _GENE_KEYS = ('gene_name', 'gene', 'gene_id')
 _FEATURES = {'transcript', 'exon', 'CDS', 'start_codon', 'stop_codon'}
@@ -367,20 +369,23 @@ def read_targets(bed_path: Union[str, Path],
     """
     by_chrom: Dict[str, List[Tuple[str, int, int]]] = {}
     for key, (c, s, e) in regions.items():
-        by_chrom.setdefault(c, []).append((key, s, e))
+        by_chrom.setdefault(contig_key(c), []).append((key, s, e))
     hits: Dict[str, List[Tuple[int, int]]] = {k: [] for k in regions}
     with _open(Path(bed_path)) as fh:
         for line in fh:
             if line.startswith(('#', 'track', 'browser')):
                 continue
             cols = line.split('\t', 3)
-            if len(cols) < 3 or cols[0] not in by_chrom:
+            if len(cols) < 3:
+                continue
+            wanted = by_chrom.get(contig_key(cols[0]))
+            if not wanted:
                 continue
             try:
                 s, e = int(cols[1]), int(cols[2])
             except ValueError:
                 continue
-            for key, rs, re_ in by_chrom[cols[0]]:
+            for key, rs, re_ in wanted:
                 if s < re_ and e > rs:
                     hits[key].append((s, e))
     merged: Dict[str, List[Tuple[int, int]]] = {}

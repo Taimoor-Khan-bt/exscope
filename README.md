@@ -14,6 +14,7 @@ ExScope turns exome and panel BAM/CRAM files into readable, per-exon coverage re
   - static PNG/PDF/SVG or interactive HTML (hover for coordinates, depth and the exact low-coverage intervals);
   - a per-exon coverage table for reports.
 - **Runs in a few hundred MB of RAM.** A streaming `samtools bedcov` depth engine and a batch pipeline that reads only the genes you ask for (see [Performance](#performance)).
+- **Mixed chromosome names.** Files that say `chrX` and files that say `X` work together; no conversion needed.
 - **Genome-build check.** Warns when the BAM and BED come from different builds (e.g. hg19 BAM with an hg38 BED) instead of quietly reporting 0×.
 - **Chromosome-level screen.** Depth ratios against the autosomal mean, for a sex check and whole-chromosome aneuploidy.
 - **Experimental CNV tools.** A Pool of Normals reference, per-exon log2 ratios, segmentation and a genome-wide profile.
@@ -267,8 +268,10 @@ exscope/
 │   ├── batch_processor.py      # Multi-gene processing
 │   ├── chromosome_coverage.py  # Chromosome-level ratios, karyotype
 │   ├── cnv.py                  # Pool of Normals, log2 ratios, segmentation (experimental)
+│   ├── contigs.py              # Matching 'chrX' and 'X' style names
 │   ├── coverage.py             # Depth engines (mosdepth / samtools bedcov), build checks
-│   └── exon_coverage.py        # Per-exon, per-base depth model
+│   ├── exon_coverage.py        # Per-exon, per-base depth model
+│   └── transcripts.py          # GTF transcripts, MANE selection, HGVS positions
 ├── visualizers/
 │   ├── chromosome_plot.py      # Plotly chromosome / CNV profile figures
 │   ├── exon_view.py            # Exon view (matplotlib + Plotly)

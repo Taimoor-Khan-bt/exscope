@@ -21,6 +21,7 @@ import pandas as pd
 import numpy as np
 from typing import List, Union, Optional
 
+from exscope.core.contigs import contig_map
 from exscope.core.coverage import CoverageCalculator, SequencingType, choose_depth_engine
 
 COORD_COLS = ['chrom', 'start', 'end']
@@ -154,7 +155,7 @@ class CNVReferenceBuilder:
     @staticmethod
     def _cleanup_temp(prefix: str):
         """Remove temporary mosdepth files."""
-        for suffix in ['.regions.bed.gz', '.regions.bed.gz.csi',
+        for suffix in ['.regions.bed.gz', '.regions.bed.gz.csi', '.regions.bed.gz.tbi',
                        '.thresholds.bed.gz', '.thresholds.bed.gz.csi',
                        '.mosdepth.global.dist.txt', '.mosdepth.region.dist.txt',
                        '.mosdepth.summary.txt', '.per-base.bed.gz', '.per-base.bed.gz.csi']:
@@ -207,6 +208,12 @@ class CNVProcessor:
                 logging.warning(f"Reference was built with '{ref_engine}' but this sample used "
                                 f"'{sample_engine}'; ratios may be biased by ~1-2%. "
                                 f"Use --depth-engine {ref_engine}.")
+
+        # The reference may come from a BED with the other naming style ('X' vs 'chrX')
+        renames = contig_map(self.ref_data['chrom'].astype(str).unique(),
+                             sample_coverage_df['chrom'].astype(str).unique())
+        self.ref_data['chrom'] = self.ref_data['chrom'].astype(str).replace(renames)
+        sample_coverage_df = sample_coverage_df.astype({'chrom': str})
 
         ref_cols = COORD_COLS + ['log2_reference', 'reliable']
         result_df = sample_coverage_df.merge(

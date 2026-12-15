@@ -16,6 +16,8 @@ import yaml
 import matplotlib.pyplot as plt
 from pygenometracks import plotTracks
 
+from exscope.core.contigs import resolve_contig
+
 @dataclass
 class GenomicRegion:
     """Represents a genomic region for visualization."""
@@ -343,13 +345,14 @@ class GenomeVisualizer:
             'chrM': 16569
         }
         
-        if chromosome not in CHROM_LENGTHS:
+        known = resolve_contig(chromosome, CHROM_LENGTHS)   # accepts '17' as well as 'chr17'
+        if known is None:
             raise ValueError(f"Unknown chromosome: {chromosome}")
             
         region = GenomicRegion(
             chrom=chromosome,
             start=0,
-            end=CHROM_LENGTHS[chromosome]
+            end=CHROM_LENGTHS[known]
         )
         
         # Use plot method with adjusted parameters for whole chromosome
